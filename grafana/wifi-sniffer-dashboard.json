@@ -92,7 +92,7 @@
       },
       "targets": [
         {
-          "expr": "sniffer_channel_retries{device=~\"$device\"} / on(device, channel) clamp_min(sniffer_channel_frames{device=~\"$device\",type=\"data\"},1) * 100",
+          "expr": "(sniffer_channel_retries{device=~\"$device\"} / on(device, channel) clamp_min(sniffer_channel_frames{device=~\"$device\",type=\"data\"},1) * 100) and on(device, channel) (sniffer_channel_frames{device=~\"$device\",type=\"data\"} > 30)",
           "legendFormat": "ch{{channel}}",
           "refId": "ch{{channel}}",
           "datasource": {
