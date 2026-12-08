@@ -1,0 +1,339 @@
+#include "capture.h"
+#include "esp_wifi.h"
+#include <stdio.h>
+#include "secrets.h"
+
+capture_t g_cap;
+
+// full ie hex is captured for the uplink ssid plus anything in DETAIL_SSIDS
+// (optional comma-separated list in secrets.h, e.g. "MyNet,MyIoT,MyGuest")
+#define MAX_DETAIL 8
+static char g_detail[MAX_DETAIL][SSID_CAP];
+static int g_detail_n = 0;
+
+void capture_detail_init(void) {
+  strlcpy(g_detail[0], WIFI_SSID, SSID_CAP);
+  g_detail_n = 1;
+#ifdef DETAIL_SSIDS
+  char buf[160];
+  strlcpy(buf, DETAIL_SSIDS, sizeof(buf));
+  char *save = NULL;
+  for (char *t = strtok_r(buf, ",", &save); t && g_detail_n < MAX_DETAIL; t = strtok_r(NULL, ",", &save)) {
+    while (*t == ' ')
+      t++;
+    strlcpy(g_detail[g_detail_n], t, SSID_CAP);
+    g_detail_n++;
+  }
+#endif
+}
+
+bool capture_wants_detail(const char *ssid) {
+  for (int i = 0; i < g_detail_n; i++)
+    if (strcmp(ssid, g_detail[i]) == 0)
+      return true;
+  return false;
+}
+
+void capture_reset_epoch(void) {
+  memset(&g_cap, 0, sizeof(g_cap));
+}
+
+void capture_init(void) {
+  capture_detail_init();
+  capture_reset_epoch();
+}
+
+static inline void sanitize_ssid(char *out, const uint8_t *in, int len) {
+  if (len > 32)
+    len = 32;
+  for (int i = 0; i < len; i++) {
+    char c = (char) in[i];
+    out[i] = (c < 32 || c > 126) ? '?' : c;
+  }
+  out[len] = 0;
+}
+
+// beacon / probe-response: parse tagged params, track per bssid
+static void handle_beacon(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_t rssi) {
+  const uint8_t *frame = pkt->payload;
+  uint16_t len = pkt->rx_ctrl.sig_len;
+  if (len < 38)
+    return;
+  // addr3 (bssid) at offset 16, fixed params 12 bytes after 24-byte header
+  const uint8_t *bssid = frame + 16;
+  const uint8_t *ies = frame + 36;
+  int ies_len = len - 36;
+
+  beacon_entry_t *e = NULL;
+  beacon_entry_t *free_slot = NULL;
+  for (int i = 0; i < MAX_BEACONS; i++) {
+    if (g_cap.beacons[i].used && memcmp(g_cap.beacons[i].bssid, bssid, 6) == 0) {
+      e = &g_cap.beacons[i];
+      break;
+    }
+    if (!g_cap.beacons[i].used && free_slot == NULL)
+      free_slot = &g_cap.beacons[i];
+  }
+  if (e == NULL) {
+    if (free_slot == NULL) {
+      g_cap.drops++;
+      return;
+    }
+    e = free_slot;
+    memset(e, 0, sizeof(*e));
+    e->used = true;
+    memcpy(e->bssid, bssid, 6);
+    e->rssi_max = -127;
+    e->rssi_last = -127;
+  }
+  e->count++;
+  if (rssi > e->rssi_max)
+    e->rssi_max = rssi;
+  e->rssi_last = rssi;
+  e->rx_channel = rxch;
+
+  int p = 0;
+  while (p + 2 <= ies_len) {
+    uint8_t id = ies[p];
+    uint8_t l = ies[p + 1];
+    if (p + 2 + l > ies_len)
+      break;
+    if (e->ie_id_count < 48) {
+      bool have = false;
+      for (int x = 0; x < e->ie_id_count; x++)
+        if (e->ie_ids[x] == id) {
+          have = true;
+          break;
+        }
+      if (!have)
+        e->ie_ids[e->ie_id_count++] = id;
+    }
+    if (id == 0 && l <= 32 && e->ssid[0] == 0)
+      sanitize_ssid(e->ssid, ies + p + 2, l);
+    if (id == 3 && l >= 1)
+      e->ap_channel = ies[p + 2];
+    p += 2 + l;
+  }
+
+  // full tagged-params hex for detail ssids, captured once per epoch per bssid
+  if (!e->has_hex && e->ssid[0] != 0 && capture_wants_detail(e->ssid)) {
+    int cap = ies_len < IE_HEX_CAP ? ies_len : IE_HEX_CAP;
+    static const char *hexd = "0123456789abcdef";
+    for (int i = 0; i < cap && i * 2 < IE_HEX_CAP * 2; i++) {
+      e->ie_hex[i * 2] = hexd[ies[i] >> 4];
+      e->ie_hex[i * 2 + 1] = hexd[ies[i] & 0xF];
+    }
+    e->ie_hex[cap * 2] = 0;
+    e->has_hex = true;
+  }
+}
+
+static void handle_probe_req(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_t rssi) {
+  const uint8_t *frame = pkt->payload;
+  uint16_t len = pkt->rx_ctrl.sig_len;
+  if (len < 26)
+    return;
+  const uint8_t *mac = frame + 10;  // addr2 = transmitter
+  const uint8_t *ies = frame + 24;
+  int ies_len = len - 24;
+
+  probe_entry_t *e = NULL;
+  probe_entry_t *free_slot = NULL;
+  for (int i = 0; i < MAX_PROBES; i++) {
+    if (g_cap.probes[i].used && memcmp(g_cap.probes[i].mac, mac, 6) == 0) {
+      e = &g_cap.probes[i];
+      break;
+    }
+    if (!g_cap.probes[i].used && free_slot == NULL)
+      free_slot = &g_cap.probes[i];
+  }
+  if (e == NULL) {
+    if (free_slot == NULL) {
+      g_cap.drops++;
+      return;
+    }
+    e = free_slot;
+    memset(e, 0, sizeof(*e));
+    e->used = true;
+    memcpy(e->mac, mac, 6);
+    e->rssi_max = -127;
+  }
+  e->count++;
+  if (rssi > e->rssi_max)
+    e->rssi_max = rssi;
+  e->channel = rxch;
+
+  // ssid is NOT always the first tag - scan forward per field notes
+  int p = 0;
+  while (p + 2 <= ies_len) {
+    uint8_t id = ies[p];
+    uint8_t l = ies[p + 1];
+    if (p + 2 + l > ies_len)
+      break;
+    if (id == 0) {
+      if (l <= 32)
+        sanitize_ssid(e->ssid, ies + p + 2, l);
+      break;
+    }
+    p += 2 + l;
+  }
+}
+
+
+// rough airtime estimate in microseconds. exact rate tables are unnecessary for
+// utilization - consistency across epochs is what matters. ht dominates modern
+// traffic; legacy fallback 24mbit-ish for ofdm, 1-2mbit for long preamble cck.
+static uint32_t estimate_airtime_us(const wifi_pkt_rx_ctrl_t *rx) {
+  uint32_t len = rx->sig_len;
+  if (len == 0)
+    return 0;
+  uint32_t bitrate_x10;  // 10x mbps to keep integer math
+  if (rx->sig_mode == 1 || rx->sig_mode == 3) {
+    // ht/vht: mcs 0-7 base rates at 20mhz long gi, x2 for 40mhz, ~x1.11 for sgi
+    static const uint16_t mcs_x10[8] = {65, 130, 195, 260, 390, 520, 585, 650};
+    uint8_t mcs = rx->mcs > 7 ? 7 : rx->mcs;
+    bitrate_x10 = mcs_x10[mcs];
+    if (rx->cwb)
+      bitrate_x10 *= 2;
+    if (rx->sgi)
+      bitrate_x10 = bitrate_x10 * 10 / 9;
+    // extra spatial streams (mcs 8-76) are squashed into the cap - fine
+  } else {
+    // legacy rate field: units of 0.5mbit for ofdm rates in the hw encoding.
+    // cck management/beacon traffic is what dominates non-ht here; approximate.
+    switch (rx->rate) {
+    case 0x0b: bitrate_x10 = 10; break;    // 1 mbit
+    case 0x0f: bitrate_x10 = 20; break;    // 2 mbit
+    case 0x0a: bitrate_x10 = 55; break;    // 5.5
+    case 0x0e: bitrate_x10 = 110; break;   // 11
+    case 0x09: bitrate_x10 = 60; break;    // 6
+    case 0x0d: bitrate_x10 = 90; break;    // 9
+    case 0x08: bitrate_x10 = 120; break;   // 12
+    case 0x0c: bitrate_x10 = 180; break;   // 18
+    case 0x00: bitrate_x10 = 240; break;   // 24
+    case 0x04: bitrate_x10 = 360; break;   // 36
+    case 0x02: bitrate_x10 = 480; break;   // 48
+    case 0x06: bitrate_x10 = 540; break;   // 54
+    default: bitrate_x10 = 240; break;
+    }
+  }
+  if (bitrate_x10 == 0)
+    return 0;
+  // airtime = preamble (20us-ish ht, ~96-192 cck - flattened) + payload time
+  uint32_t payload_us = (uint32_t) ((len * 8ULL * 10ULL) / bitrate_x10);
+  return 20 + payload_us;
+}
+
+static void track_talker(const uint8_t *mac, uint8_t rxch, int8_t rssi, uint32_t airtime) {
+  talker_entry_t *e = NULL;
+  talker_entry_t *free_slot = NULL;
+  talker_entry_t *weakest = NULL;
+  for (int i = 0; i < MAX_TALKERS; i++) {
+    talker_entry_t *t = &g_cap.talkers[i];
+    if (t->used && memcmp(t->mac, mac, 6) == 0) {
+      e = t;
+      break;
+    }
+    if (!t->used && free_slot == NULL)
+      free_slot = t;
+    if (weakest == NULL || t->airtime_us < weakest->airtime_us)
+      weakest = t;
+  }
+  if (e == NULL) {
+    e = free_slot ? free_slot : weakest;  // evict lowest-airtime when full
+    if (e == NULL)
+      return;
+    memset(e, 0, sizeof(*e));
+    e->used = true;
+    memcpy(e->mac, mac, 6);
+    e->rssi_max = -127;
+  }
+  e->frames++;
+  e->airtime_us += airtime;
+  e->channel = rxch;
+  if (rssi > e->rssi_max)
+    e->rssi_max = rssi;
+}
+
+void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
+  g_cap.cb_hits++;
+  if (buf == NULL)
+    return;
+  const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *) buf;
+  uint8_t rxch = pkt->rx_ctrl.channel;
+  if (rxch < 1 || rxch > MAX_CHANNEL)
+    rxch = 0;
+  int8_t rssi = pkt->rx_ctrl.rssi;
+
+  if (type == WIFI_PKT_MGMT)
+    g_cap.mgmt[rxch]++;
+  else if (type == WIFI_PKT_DATA)
+    g_cap.data[rxch]++;
+  else if (type == WIFI_PKT_CTRL)
+    g_cap.ctrl[rxch]++;
+  else
+    g_cap.misc[rxch]++;
+
+  g_cap.rssi_sum[rxch] += rssi;
+  g_cap.rssi_n[rxch]++;
+  if (rssi > g_cap.rssi_max[rxch] || g_cap.rssi_n[rxch] == 1)
+    g_cap.rssi_max[rxch] = rssi;
+
+  uint32_t airtime = estimate_airtime_us(&pkt->rx_ctrl);
+  g_cap.airtime_us[rxch] += airtime;
+  if (pkt->rx_ctrl.sig_mode == 1 || pkt->rx_ctrl.sig_mode == 3)
+    g_cap.ht_frames[rxch]++;
+  // noise floor: only present on some s3 frames, ignore zero garbage
+  if (pkt->rx_ctrl.noise_floor < 0 && pkt->rx_ctrl.noise_floor > -128) {
+    g_cap.noise_sum[rxch] += pkt->rx_ctrl.noise_floor;
+    g_cap.noise_n[rxch]++;
+    if (pkt->rx_ctrl.noise_floor > g_cap.noise_max[rxch] || g_cap.noise_n[rxch] == 1)
+      g_cap.noise_max[rxch] = pkt->rx_ctrl.noise_floor;
+  }
+
+  if (type == WIFI_PKT_DATA) {
+    // retry bit: frame control bit 11 (byte1 bit 3)
+    if (pkt->payload[1] & 0x08)
+      g_cap.retries[rxch]++;
+    // transmitter is always addr2 regardless of ds direction
+    if (pkt->rx_ctrl.sig_len >= 16)
+      track_talker(pkt->payload + 10, rxch, rssi, airtime);
+    return;
+  }
+  if (type != WIFI_PKT_MGMT)
+    return;
+
+  const uint8_t *frame = pkt->payload;
+  if (pkt->rx_ctrl.sig_len < 24)
+    return;
+  uint16_t fc = frame[0] | (frame[1] << 8);
+  uint8_t subtype = (fc >> 4) & 0xF;
+  if (subtype == 8 || subtype == 5)
+    handle_beacon(pkt, rxch, rssi);
+  else if (subtype == 4)
+    handle_probe_req(pkt, rxch, rssi);
+  else if (subtype == 12 || subtype == 10)  // deauth, disassoc - div counts these for a reason
+    g_cap.deauths[rxch]++;
+}
+
+// strongest heard beacon for ssid - lets the uplink window skip scanning entirely
+bool capture_strongest_ap(const char *ssid, uint8_t bssid_out[6], uint8_t *ch_out) {
+  int best = -1;
+  for (int i = 0; i < MAX_BEACONS; i++) {
+    beacon_entry_t *e = &g_cap.beacons[i];
+    if (!e->used || !e->ssid[0])
+      continue;
+    if (strcmp(e->ssid, ssid) != 0)
+      continue;
+    if (best < 0 || e->rssi_max > g_cap.beacons[best].rssi_max)
+      best = i;
+  }
+  if (best < 0)
+    return false;
+  memcpy(bssid_out, g_cap.beacons[best].bssid, 6);
+  // rx_channel is where the radio happened to be tuned - strong beacons bleed
+  // into adjacent channels. the advertised channel in the DS param is truth.
+  uint8_t apch = g_cap.beacons[best].ap_channel;
+  *ch_out = apch ? apch : g_cap.beacons[best].rx_channel;
+  return true;
+}

@@ -1,0 +1,234 @@
+// bare esp-idf wifi metadata sniffer.
+// architecture: duty-cycled, because the esp wifi driver only delivers
+// promiscuous frames reliably when the sta is NOT associated (scan-gated rx
+// path - esp-idf 9064/19550). sniff window: driver up, no connection, free
+// channel hopping. uplink window: connect, publish, disconnect.
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/event_groups.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_netif.h"
+#include "nvs_flash.h"
+#include "esp_ota_ops.h"
+#include "capture.h"
+#include "secrets.h"
+
+void publish_mqtt_init(void);
+void publish_mqtt_stop(void);
+bool publish_mqtt_ready(void);
+int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms);
+int publish_beacons(void);
+int publish_probes(void);
+void publish_set_name_from_mac(const uint8_t mac[6]);
+bool ota_check_and_update(void);
+
+static const char *TAG = "sniffer";
+
+#define SNIFF_MS 24000
+#define UPLINK_MAX_MS 16000
+#define HOP_MS 250
+#define PUBLISH_SETTLE_MS 1200
+
+static EventGroupHandle_t g_events;
+#define GOT_IP_BIT BIT0
+
+static uint32_t RTC_DATA_ATTR g_boot_count = 0;
+static uint32_t RTC_DATA_ATTR g_uplink_fails = 0;
+static esp_reset_reason_t g_reset_reason;
+
+static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
+  if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+    xEventGroupSetBits(g_events, GOT_IP_BIT);
+  } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+    wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *) data;
+    ESP_LOGW(TAG, "sta disconnected, reason=%d", d->reason);
+  } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+    ESP_LOGI(TAG, "sta start");
+  } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+    wifi_event_sta_scan_done_t *d = (wifi_event_sta_scan_done_t *) data;
+    ESP_LOGI(TAG, "scan done: %u aps", d->number);
+  }
+}
+
+static void hop_task(void *arg) {
+  uint8_t ch = 1;
+  while (1) {
+    esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    vTaskDelay(1);  // let the switch land before counting dwell - marauder does this
+    g_cap.dwell_ms[ch] += HOP_MS;
+    ch++;
+    if (ch > MAX_CHANNEL)
+      ch = 1;
+    vTaskDelay(pdMS_TO_TICKS(HOP_MS));
+  }
+}
+
+static void promiscuous_on(void) {
+  wifi_promiscuous_filter_t filter = {0};
+  filter.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA | WIFI_PROMIS_FILTER_MASK_CTRL | WIFI_PROMIS_FILTER_MASK_MISC;
+  esp_wifi_set_promiscuous_filter(&filter);
+  esp_wifi_set_promiscuous_rx_cb(capture_rx_cb);
+  esp_wifi_set_promiscuous(true);
+}
+
+void app_main(void) {
+  g_boot_count++;
+  g_reset_reason = esp_reset_reason();
+  esp_err_t r = nvs_flash_init();
+  if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    nvs_flash_erase();
+    nvs_flash_init();
+  }
+  esp_netif_init();
+  esp_event_loop_create_default();
+  esp_netif_create_default_wifi_sta();
+  g_events = xEventGroupCreate();
+
+  wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+  esp_wifi_init(&cfg);
+  esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL, NULL);
+  esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, NULL);
+  esp_wifi_set_mode(WIFI_MODE_STA);
+  esp_wifi_set_storage(WIFI_STORAGE_RAM);
+
+  capture_init();
+  {
+    uint8_t mac[6];
+    esp_wifi_get_mac(WIFI_IF_STA, mac);
+    publish_set_name_from_mac(mac);
+  }
+  ESP_LOGI(TAG, "boot %lu rr=%d: sniff %dms uplink-max %dms hop %dms",
+           (unsigned long) g_boot_count, (int) g_reset_reason, SNIFF_MS, UPLINK_MAX_MS, HOP_MS);
+
+  TaskHandle_t hopper = NULL;
+
+  while (1) {
+    // ---- sniff window: driver up, NOT associated, free hopping ----
+    esp_wifi_start();
+    capture_reset_epoch();
+    promiscuous_on();
+    xTaskCreate(hop_task, "hop", 2048, NULL, 5, &hopper);
+    ESP_LOGI(TAG, "sniff window start");
+    vTaskDelay(pdMS_TO_TICKS(SNIFF_MS));
+    if (hopper) {
+      vTaskDelete(hopper);
+      hopper = NULL;
+    }
+    esp_wifi_set_promiscuous(false);
+
+    // ---- uplink window: associate, publish, disconnect ----
+    ESP_LOGI(TAG, "uplink window start, cb=%lu drops=%lu", (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.drops);
+    {
+      int shown = 0;
+      for (int i = 0; i < MAX_BEACONS && shown < 10; i++) {
+        beacon_entry_t *e = &g_cap.beacons[i];
+        if (!e->used)
+          continue;
+        ESP_LOGI(TAG, "  survey: '%s' ch%d rssi%d cnt%lu", e->ssid, e->rx_channel, e->rssi_max, (unsigned long) e->count);
+        shown++;
+      }
+      if (!shown)
+        ESP_LOGW(TAG, "  survey: beacon table EMPTY");
+    }
+    wifi_config_t wc = {0};
+    strlcpy((char *) wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
+    strlcpy((char *) wc.sta.password, WIFI_PASSWORD, sizeof(wc.sta.password));
+    wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    // scan is unreliable after a promiscuous hopping window (no_ap_found even
+    // with loud beacons) - but the sniff data itself says exactly where the
+    // strongest copy of our ssid lives. pin bssid+channel, skip scanning.
+    uint8_t pin_bssid[6];
+    uint8_t pin_ch;
+    if (capture_strongest_ap(WIFI_SSID, pin_bssid, &pin_ch)) {
+      memcpy(wc.sta.bssid, pin_bssid, 6);
+      wc.sta.bssid_set = 1;
+      wc.sta.channel = pin_ch;
+      ESP_LOGI(TAG, "pinning %02x:%02x:%02x:%02x:%02x:%02x ch%d from survey",
+               pin_bssid[0], pin_bssid[1], pin_bssid[2], pin_bssid[3], pin_bssid[4], pin_bssid[5], pin_ch);
+    }
+    esp_wifi_set_config(WIFI_IF_STA, &wc);
+    bool published_ok = false;
+    xEventGroupClearBits(g_events, GOT_IP_BIT);
+    esp_err_t crc = esp_wifi_connect();
+    if (crc != ESP_OK)
+      ESP_LOGW(TAG, "esp_wifi_connect rc=%s", esp_err_to_name(crc));
+
+    uint32_t waited = 0;
+    bool got_ip = false;
+    bool retried = false;
+    while (waited < UPLINK_MAX_MS) {
+      if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & GOT_IP_BIT) {
+        got_ip = true;
+        break;
+      }
+      waited += 500;
+      if (!retried && waited >= 6000) {
+        retried = true;
+        ESP_LOGW(TAG, "no ip after 6s, retrying connect");
+        crc = esp_wifi_connect();
+        if (crc != ESP_OK)
+          ESP_LOGW(TAG, "retry esp_wifi_connect rc=%s", esp_err_to_name(crc));
+      }
+    }
+
+    if (got_ip) {
+      publish_mqtt_init();
+      // wait for mqtt session
+      uint32_t mw = 0;
+      while (mw < 5000 && !publish_mqtt_ready()) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        mw += 200;
+      }
+      if (publish_mqtt_ready()) {
+        vTaskDelay(pdMS_TO_TICKS(PUBLISH_SETTLE_MS / 4));
+        uint32_t up_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
+        publish_stats(up_s, (int) g_reset_reason, g_boot_count, SNIFF_MS);
+        publish_beacons();
+        publish_probes();
+        ESP_LOGI(TAG, "published epoch");
+        published_ok = true;
+        g_uplink_fails = 0;
+        // first successful publish proves this firmware works - cancel rollback
+        // factory partitions have nothing to validate - only meaningful in ota slots
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        if (running && running->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY)
+          esp_ota_mark_app_valid_cancel_rollback();
+        vTaskDelay(pdMS_TO_TICKS(800));  // tcp flush margin
+#ifdef OTA_HOST
+        if (ota_check_and_update()) {
+          vTaskDelay(pdMS_TO_TICKS(500));
+          esp_restart();
+        }
+#endif
+      } else {
+        ESP_LOGW(TAG, "mqtt never ready, skipping publish");
+      }
+      publish_mqtt_stop();
+    } else {
+      ESP_LOGW(TAG, "no ip in %dms, skipping publish", UPLINK_MAX_MS);
+    }
+    // self-healing: a firmware that cannot reach the network cannot be ota-rescued.
+    // after enough consecutive failures, reboot - with rollback enabled the
+    // bootloader reverts unvalidated firmware to the previous working slot.
+    if (!published_ok) {
+      g_uplink_fails++;
+      if (g_uplink_fails >= 4) {
+        ESP_LOGE(TAG, "%lu consecutive uplink failures, rebooting for rollback", (unsigned long) g_uplink_fails);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
+      }
+    }
+
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_wifi_stop();
+    // note: esp_wifi_restore() here breaks the next connect outright - the driver
+    // loses more state than the config re-set restores. marauder can afford it
+    // because it never connects; we cannot.
+    // loop: next sniff window
+  }
+}
