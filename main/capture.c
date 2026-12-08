@@ -34,8 +34,49 @@ bool capture_wants_detail(const char *ssid) {
   return false;
 }
 
+// tracked-mac config: lives outside g_cap so epoch resets do not clear it.
+// reset copies the macs back into the fresh per-epoch stat entries.
+static uint8_t g_tracked_cfg[MAX_TRACKED][6];
+static int g_tracked_n = 0;
+
+void capture_set_tracked(const uint8_t macs[][6], int n) {
+  if (n > MAX_TRACKED)
+    n = MAX_TRACKED;
+  memset(g_tracked_cfg, 0, sizeof(g_tracked_cfg));
+  for (int i = 0; i < n; i++)
+    memcpy(g_tracked_cfg[i], macs[i], 6);
+  g_tracked_n = n;
+}
+
+int capture_tracked_count(void) {
+  return g_tracked_n;
+}
+
 void capture_reset_epoch(void) {
   memset(&g_cap, 0, sizeof(g_cap));
+  for (int i = 0; i < g_tracked_n; i++) {
+    memcpy(g_cap.tracked[i].mac, g_tracked_cfg[i], 6);
+    g_cap.tracked[i].used = true;
+    g_cap.tracked[i].rssi_max = -127;
+  }
+}
+
+static inline void track_frame(const uint8_t *tx, const uint8_t *rx1, int8_t rssi, uint32_t airtime, bool retry) {
+  for (int i = 0; i < g_tracked_n; i++) {
+    tracked_entry_t *t = &g_cap.tracked[i];
+    if (!t->used)
+      continue;
+    if (tx && memcmp(t->mac, tx, 6) == 0) {
+      t->frames++;
+      t->airtime_us += airtime;
+      if (retry)
+        t->retries++;
+      if (rssi > t->rssi_max)
+        t->rssi_max = rssi;
+    } else if (rx1 && memcmp(t->mac, rx1, 6) == 0) {
+      t->to_frames++;
+    }
+  }
 }
 
 void capture_init(void) {
@@ -255,6 +296,16 @@ static void track_talker(const uint8_t *mac, uint8_t rxch, int8_t rssi, uint32_t
     e->rssi_max = rssi;
 }
 
+// advertised channel for a transmitting bssid, if the beacon survey knows it.
+// data frames heard on the wrong channel (bleed) get attributed to truth.
+static uint8_t ap_channel_of(const uint8_t *bssid) {
+  for (int i = 0; i < MAX_BEACONS; i++) {
+    if (g_cap.beacons[i].used && memcmp(g_cap.beacons[i].bssid, bssid, 6) == 0)
+      return g_cap.beacons[i].ap_channel;
+  }
+  return 0;
+}
+
 void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
   g_cap.cb_hits++;
   if (buf == NULL)
@@ -292,12 +343,28 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
   }
 
   if (type == WIFI_PKT_DATA) {
-    // retry bit: frame control bit 11 (byte1 bit 3)
-    if (pkt->payload[1] & 0x08)
-      g_cap.retries[rxch]++;
+    bool retry = (pkt->payload[1] & 0x08) != 0;
     // transmitter is always addr2 regardless of ds direction
-    if (pkt->rx_ctrl.sig_len >= 16)
-      track_talker(pkt->payload + 10, rxch, rssi, airtime);
+    const uint8_t *tx = pkt->rx_ctrl.sig_len >= 16 ? pkt->payload + 10 : NULL;
+    const uint8_t *rx1 = pkt->rx_ctrl.sig_len >= 10 ? pkt->payload + 4 : NULL;
+    if (g_tracked_n > 0 && (tx || rx1))
+      track_frame(tx, rx1, rssi, airtime, retry);
+    if (tx)
+      track_talker(tx, rxch, rssi, airtime);
+    // channel attribution refinement: when the transmitter is a surveyed ap
+    // whose advertised channel is known, the frame really occupies that
+    // channel even if bleed put it in this dwell. move retry+airtime accounting.
+    uint8_t effch = rxch;
+    if (tx) {
+      uint8_t apch = ap_channel_of(tx);
+      if (apch >= 1 && apch <= MAX_CHANNEL && apch != rxch) {
+        g_cap.airtime_us[rxch] -= airtime < g_cap.airtime_us[rxch] ? airtime : g_cap.airtime_us[rxch];
+        g_cap.airtime_us[apch] += airtime;
+        effch = apch;
+      }
+    }
+    if (retry)
+      g_cap.retries[effch]++;
     return;
   }
   if (type != WIFI_PKT_MGMT)

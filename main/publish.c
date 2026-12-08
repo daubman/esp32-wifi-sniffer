@@ -70,14 +70,14 @@ static int pub(const char *suffix, const char *payload, int len) {
 }
 
 // stats json: per-channel counts incl retries/rssi misc, plus liveness counters
-int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms) {
-  int cap = 4096;
+int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts) {
+  int cap = 6144;
   char *j = malloc(cap);
   if (!j)
     return -1;
-  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"ch\":[",
+  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"ch\":[",
                    (unsigned long) uptime_s, rr, (unsigned long) boots, (unsigned long) sniff_ms,
-                   (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
+                   (unsigned long) ts, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
   for (int c = 1; c <= MAX_CHANNEL; c++) {
     int avg = g_cap.rssi_n[c] ? (int) (g_cap.rssi_sum[c] / g_cap.rssi_n[c]) : 0;
     int navg = g_cap.noise_n[c] ? (int) (g_cap.noise_sum[c] / (int32_t) g_cap.noise_n[c]) : 0;
@@ -105,6 +105,21 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms) 
       if (n >= cap - 128)
         break;
     }
+  }
+  if (capture_tracked_count() > 0) {
+    n += snprintf(j + n, cap - n, ",\"tracked\":[");
+    bool first = true;
+    for (int i = 0; i < MAX_TRACKED; i++) {
+      tracked_entry_t *t = &g_cap.tracked[i];
+      if (!t->used)
+        continue;
+      n += snprintf(j + n, cap - n, "%s{\"m\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"f\":%lu,\"to\":%lu,\"r\":%lu,\"air\":%lu,\"rssi\":%d}",
+                    first ? "" : ",", t->mac[0], t->mac[1], t->mac[2], t->mac[3], t->mac[4], t->mac[5],
+                    (unsigned long) t->frames, (unsigned long) t->to_frames, (unsigned long) t->retries,
+                    (unsigned long) t->airtime_us, t->rssi_max);
+      first = false;
+    }
+    n += snprintf(j + n, cap - n, "]");
   }
   n += snprintf(j + n, cap - n, "]}");
   int rc = pub("stats", j, n);

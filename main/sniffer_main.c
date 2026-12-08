@@ -14,13 +14,18 @@
 #include "esp_netif.h"
 #include "nvs_flash.h"
 #include "esp_ota_ops.h"
+#include "esp_sntp.h"
+#include "esp_http_client.h"
+#include "cJSON.h"
+#include <time.h>
 #include "capture.h"
 #include "secrets.h"
 
 void publish_mqtt_init(void);
 void publish_mqtt_stop(void);
 bool publish_mqtt_ready(void);
-int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms);
+int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts);
+const char *publish_device_name(void);
 int publish_beacons(void);
 int publish_probes(void);
 void publish_set_name_from_mac(const uint8_t mac[6]);
@@ -74,6 +79,78 @@ static void promiscuous_on(void) {
   esp_wifi_set_promiscuous_rx_cb(capture_rx_cb);
   esp_wifi_set_promiscuous(true);
 }
+
+#ifdef OTA_HOST
+// pull tracked.json from the ota host once per uplink. format:
+// {"global": ["aa:bb:.."], "devices": {"sniffer-xxxxxx": ["cc:dd:.."]}}
+// a device watches the union of global plus its own entry. missing file or
+// fetch failure just keeps the previous list - nonfatal by design.
+static void tracked_fetch_update(void) {
+  char url[128];
+  snprintf(url, sizeof(url), "http://%s:8088/tracked.json", OTA_HOST);
+  esp_http_client_config_t vc = {.url = url, .timeout_ms = 3000};
+  esp_http_client_handle_t h = esp_http_client_init(&vc);
+  if (!h)
+    return;
+  if (esp_http_client_open(h, 0) != ESP_OK) {
+    esp_http_client_cleanup(h);
+    return;
+  }
+  esp_http_client_fetch_headers(h);
+  char buf[1024];
+  int rlen = esp_http_client_read(h, buf, sizeof(buf) - 1);
+  esp_http_client_close(h);
+  esp_http_client_cleanup(h);
+  if (rlen <= 0)
+    return;
+  buf[rlen] = 0;
+  cJSON *root = cJSON_Parse(buf);
+  if (!root)
+    return;
+  uint8_t macs[MAX_TRACKED][6];
+  int n = 0;
+  const char *keys[2] = {"global", publish_device_name()};
+  // "devices" object holds per-device keys; global is a top-level array
+  for (int k = 0; k < 2 && n < MAX_TRACKED; k++) {
+    cJSON *arr;
+    if (k == 0)
+      arr = cJSON_GetObjectItem(root, "global");
+    else {
+      cJSON *devs = cJSON_GetObjectItem(root, "devices");
+      arr = devs ? cJSON_GetObjectItem(devs, keys[1]) : NULL;
+    }
+    if (!cJSON_IsArray(arr))
+      continue;
+    cJSON *it;
+    cJSON_ArrayForEach(it, arr) {
+      if (n >= MAX_TRACKED)
+        break;
+      if (!cJSON_IsString(it))
+        continue;
+      unsigned int b[6];
+      if (sscanf(it->valuestring, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+        bool dup = false;
+        for (int d = 0; d < n; d++) {
+          if (memcmp(macs[d], b, 6) == 0) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) {
+          for (int x = 0; x < 6; x++)
+            macs[n][x] = (uint8_t) b[x];
+          n++;
+        }
+      }
+    }
+  }
+  cJSON_Delete(root);
+  if (n > 0) {
+    capture_set_tracked((const uint8_t (*)[6]) macs, n);
+    ESP_LOGI(TAG, "tracked-macs updated: %d entries", n);
+  }
+}
+#endif
 
 void app_main(void) {
   g_boot_count++;
@@ -176,6 +253,17 @@ void app_main(void) {
     }
 
     if (got_ip) {
+      static bool sntp_started = false;
+      if (!sntp_started) {
+        sntp_started = true;
+        esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+#ifdef NTP_HOST
+        esp_sntp_setservername(0, NTP_HOST);
+#else
+        esp_sntp_setservername(0, "pool.ntp.org");
+#endif
+        esp_sntp_init();
+      }
       publish_mqtt_init();
       // wait for mqtt session
       uint32_t mw = 0;
@@ -186,7 +274,9 @@ void app_main(void) {
       if (publish_mqtt_ready()) {
         vTaskDelay(pdMS_TO_TICKS(PUBLISH_SETTLE_MS / 4));
         uint32_t up_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
-        publish_stats(up_s, (int) g_reset_reason, g_boot_count, SNIFF_MS);
+        time_t now = time(NULL);
+        uint32_t ts = now > 1700000000 ? (uint32_t) now : 0;
+        publish_stats(up_s, (int) g_reset_reason, g_boot_count, SNIFF_MS, ts);
         publish_beacons();
         publish_probes();
         ESP_LOGI(TAG, "published epoch");
@@ -199,6 +289,7 @@ void app_main(void) {
           esp_ota_mark_app_valid_cancel_rollback();
         vTaskDelay(pdMS_TO_TICKS(800));  // tcp flush margin
 #ifdef OTA_HOST
+        tracked_fetch_update();
         if (ota_check_and_update()) {
           vTaskDelay(pdMS_TO_TICKS(500));
           esp_restart();

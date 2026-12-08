@@ -47,6 +47,20 @@ typedef struct {
   bool used;
 } talker_entry_t;
 
+// tracked-macos: devices of interest always get per-epoch stats regardless of
+// airtime rank. the mac list is config (persists across epochs, set from the
+// server-pulled tracked.json); the counters reset per epoch like everything else.
+#define MAX_TRACKED 8
+typedef struct {
+  uint8_t mac[6];
+  uint32_t frames;      // transmitted by it (addr2)
+  uint32_t to_frames;   // addressed to it (addr1)
+  uint32_t retries;
+  uint32_t airtime_us;
+  int8_t rssi_max;
+  bool used;
+} tracked_entry_t;
+
 typedef struct {
   // per-channel aggregates, index 1..13
   uint32_t mgmt[MAX_CHANNEL + 2];
@@ -68,6 +82,7 @@ typedef struct {
   uint32_t cb_lock_miss;  // callback couldn't take lock - contention indicator
   uint32_t drops;         // table-full drops
   talker_entry_t talkers[MAX_TALKERS];
+  tracked_entry_t tracked[MAX_TRACKED];
   beacon_entry_t beacons[MAX_BEACONS];
   probe_entry_t probes[MAX_PROBES];
 } capture_t;
@@ -82,3 +97,7 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type);
 
 // ie detail ssids - full hex captured for these
 bool capture_wants_detail(const char *ssid);
+
+// replace the tracked-mac config list. persists across epochs in ram.
+void capture_set_tracked(const uint8_t macs[][6], int n);
+int capture_tracked_count(void);
