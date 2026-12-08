@@ -31,6 +31,15 @@ directly on the chip) and one labeled **UART/COM** (a USB-serial bridge).
   chips (CH343/CH9102). If every flash fails at the write stage on a Mac,
   use the native USB port instead of the UART port.
 
+### After flashing: power-cycle, do not just reset
+
+A board flashed while powered can come up with a warm power rail and stale RF
+calibration state. The signature is subtle: the firmware runs, the survey
+hears beacons fine, but authentication to the uplink AP expires repeatedly
+(reason 2 / AUTH_EXPIRE) because the transmit path never calibrates. A true
+cold power cycle (unplug, wait a few seconds, replug) fixes it. USB resets
+and software restarts do not - they do not cycle the rail.
+
 ### Serial console
 
 Logs go to UART0 at 115200. On dual-port boards that is the port labeled
