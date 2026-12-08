@@ -15,6 +15,7 @@
 #include "nvs_flash.h"
 #include "esp_ota_ops.h"
 #include "esp_sntp.h"
+#include "esp_task_wdt.h"
 #include "esp_http_client.h"
 #include "cJSON.h"
 #include <time.h>
@@ -43,6 +44,9 @@ static EventGroupHandle_t g_events;
 
 static uint32_t RTC_DATA_ATTR g_boot_count = 0;
 static uint32_t RTC_DATA_ATTR g_uplink_fails = 0;
+// consecutive boots that never reached a publish - crash/hang loop detector.
+// while firmware is unvalidated, hitting the limit reboots into rollback.
+static uint32_t RTC_DATA_ATTR g_boots_no_publish = 0;
 static esp_reset_reason_t g_reset_reason;
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
@@ -154,7 +158,14 @@ static void tracked_fetch_update(void) {
 
 void app_main(void) {
   g_boot_count++;
+  g_boots_no_publish++;
   g_reset_reason = esp_reset_reason();
+  if (g_boots_no_publish >= 5) {
+    // five boots without a publish means crash-looping before uplink. rebooting
+    // now (rather than after another doomed sniff window) minimizes time to
+    // rollback - unvalidated firmware reverts to the last working slot.
+    esp_restart();
+  }
   esp_err_t r = nvs_flash_init();
   if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) {
     nvs_flash_erase();
@@ -282,15 +293,26 @@ void app_main(void) {
         ESP_LOGI(TAG, "published epoch");
         published_ok = true;
         g_uplink_fails = 0;
+        g_boots_no_publish = 0;
         // first successful publish proves this firmware works - cancel rollback
-        // factory partitions have nothing to validate - only meaningful in ota slots
+        // validate only after repeated good publishes - a single publish proves
+        // almost nothing (the fleet bricked itself post-validation in a later
+        // crash). unvalidated firmware still rolls back on reboot until then.
+        static uint32_t good_publishes = 0;
+        good_publishes++;
         const esp_partition_t *running = esp_ota_get_running_partition();
-        if (running && running->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY)
-          esp_ota_mark_app_valid_cancel_rollback();
+        if (running && running->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY && good_publishes >= 2) {
+          esp_err_t mv = esp_ota_mark_app_valid_cancel_rollback();
+          if (mv == ESP_OK)
+            ESP_LOGI(TAG, "firmware validated after %lu publishes", (unsigned long) good_publishes);
+        }
         vTaskDelay(pdMS_TO_TICKS(800));  // tcp flush margin
 #ifdef OTA_HOST
+        // ota check runs FIRST: if anything later in this window wedges the
+        // device, the rescue path has already had its chance to update.
+        bool updated = ota_check_and_update();
         tracked_fetch_update();
-        if (ota_check_and_update()) {
+        if (updated) {
           vTaskDelay(pdMS_TO_TICKS(500));
           esp_restart();
         }
