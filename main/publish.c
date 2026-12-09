@@ -1,6 +1,9 @@
 #include "capture.h"
+#include "cmd.h"
 #include "secrets.h"
 #include "mqtt_client.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #ifdef __has_include
 #if __has_include("version.h")
 #include "version.h"
@@ -11,26 +14,63 @@
 #endif
 #include "esp_log.h"
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
+
+const char *publish_device_name(void);
+
+// ip of the current association, set by the main loop after got_ip. included
+// in stats so the fleet is reachable without dhcp-table archaeology -
+// stay-mode http scraping, correlate-with-dhcp debugging.
 
 static const char *TAG = "publish";
 static esp_mqtt_client_handle_t g_client = NULL;
 static volatile bool g_mqtt_ready = false;
 
 static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t id, void *data) {
-  if (id == MQTT_EVENT_CONNECTED)
+  esp_mqtt_event_handle_t ev = (esp_mqtt_event_handle_t) data;
+  if (id == MQTT_EVENT_CONNECTED) {
     g_mqtt_ready = true;
-  else if (id == MQTT_EVENT_DISCONNECTED)
+    // persistent session: the broker queues qos1 messages on these topics while
+    // we are offline (sniffing) and hands them over the moment we reconnect.
+    // resubscribing each connect is idempotent - the session survives.
+    char topic[96];
+    snprintf(topic, sizeof(topic), "sniffer/%s/cmd", publish_device_name());
+    esp_mqtt_client_subscribe(g_client, topic, 1);
+    esp_mqtt_client_subscribe(g_client, "sniffer/all/cmd", 1);
+    // retained presence: broker knows in real time when a device is in its
+    // uplink window. ungraceful loss flips it via the lwt; graceful cycling
+    // publishes offline deliberately before disconnecting.
+    snprintf(topic, sizeof(topic), "sniffer/%s/state", publish_device_name());
+    esp_mqtt_client_publish(g_client, topic, "online", 0, 1, 1);
+  } else if (id == MQTT_EVENT_DISCONNECTED) {
     g_mqtt_ready = false;
+  } else if (id == MQTT_EVENT_DATA) {
+    // command topics end in /cmd; payload is a json command
+    if (ev->topic_len > 4 && strncmp(ev->topic + ev->topic_len - 4, "/cmd", 4) == 0)
+      cmd_handle(ev->data, ev->data_len);
+  }
 }
 
 void publish_mqtt_init(void) {
   static char uri[80];
   snprintf(uri, sizeof(uri), "mqtt://%s:1883", MQTT_HOST);
+  char lwt_topic[96];
+  snprintf(lwt_topic, sizeof(lwt_topic), "sniffer/%s/state", publish_device_name());
   esp_mqtt_client_config_t cfg = {
       .broker.address.uri = uri,
       .credentials.username = MQTT_USER,
       .credentials.authentication.password = MQTT_PASSWORD,
+      // clean_session=false: subscriptions and qos1 messages survive our
+      // deliberate disconnects - that is the push channel. commands sent while
+      // a device sniffs are delivered at its next uplink, no polling needed.
+      .session.disable_clean_session = true,
+      .session.last_will = {
+          .topic = lwt_topic,
+          .msg = "offline",
+          .qos = 1,
+          .retain = 1,
+      },
   };
   g_client = esp_mqtt_client_init(&cfg);
   esp_mqtt_client_register_event(g_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
@@ -39,6 +79,12 @@ void publish_mqtt_init(void) {
 
 void publish_mqtt_stop(void) {
   if (g_client) {
+    if (g_mqtt_ready) {
+      char topic[96];
+      snprintf(topic, sizeof(topic), "sniffer/%s/state", publish_device_name());
+      esp_mqtt_client_publish(g_client, topic, "offline", 0, 1, 1);
+      vTaskDelay(pdMS_TO_TICKS(150));
+    }
     esp_mqtt_client_stop(g_client);
     esp_mqtt_client_destroy(g_client);
     g_client = NULL;
@@ -61,6 +107,13 @@ const char *publish_device_name(void) {
   return g_name[0] ? g_name : "sniffer-unset";
 }
 
+static char g_ip[16] = "0.0.0.0";
+void publish_set_ip(uint32_t ipaddr) {
+  snprintf(g_ip, sizeof(g_ip), "%lu.%lu.%lu.%lu",
+           (unsigned long) (ipaddr & 0xff), (unsigned long) ((ipaddr >> 8) & 0xff),
+           (unsigned long) ((ipaddr >> 16) & 0xff), (unsigned long) ((ipaddr >> 24) & 0xff));
+}
+
 static void json_escape(char *out, size_t outsz, const char *in) {
   size_t o = 0;
   for (const char *c = in; *c && o + 2 < outsz; c++) {
@@ -78,14 +131,14 @@ static int pub(const char *suffix, const char *payload, int len) {
 }
 
 // stats json: per-channel counts incl retries/rssi misc, plus liveness counters
-int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts) {
+int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails) {
   int cap = 6144;
   char *j = malloc(cap);
   if (!j)
     return -1;
-  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"ch\":[",
+  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"ip\":\"%s\",\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"ch\":[",
                    (unsigned long) uptime_s, rr, (unsigned long) boots, (unsigned long) sniff_ms,
-                   (unsigned long) ts, FW_VERSION, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
+                   (unsigned long) ts, FW_VERSION, (unsigned long) seq, (unsigned long) connfails, g_ip, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
   for (int c = 1; c <= MAX_CHANNEL; c++) {
     int avg = g_cap.rssi_n[c] ? (int) (g_cap.rssi_sum[c] / g_cap.rssi_n[c]) : 0;
     int navg = g_cap.noise_n[c] ? (int) (g_cap.noise_sum[c] / (int32_t) g_cap.noise_n[c]) : 0;
@@ -114,6 +167,7 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
         break;
     }
   }
+  n += snprintf(j + n, cap - n, "]");  // close talk array - dropped when tracked was added; malformed json without it
   if (capture_tracked_count() > 0) {
     n += snprintf(j + n, cap - n, ",\"tracked\":[");
     bool first = true;
@@ -129,7 +183,7 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
     }
     n += snprintf(j + n, cap - n, "]");
   }
-  n += snprintf(j + n, cap - n, "]}");
+  n += snprintf(j + n, cap - n, "}");
   int rc = pub("stats", j, n);
   free(j);
   return rc;

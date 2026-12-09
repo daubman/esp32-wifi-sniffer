@@ -2,6 +2,7 @@
 // if it differs from the baked-in FW_VERSION, pull firmware.bin with
 // esp_https_ota and reboot into it. http on the flat lan is fine - no pii.
 #include <string.h>
+#include <stdlib.h>
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
 #include "esp_log.h"
@@ -43,8 +44,15 @@ bool ota_check_and_update(void) {
     else
       break;
   }
-  if (strcmp(vbuf, FW_VERSION) == 0) {
-    ESP_LOGI(TAG, "firmware current (%s)", FW_VERSION);
+  // versions are yyyymmddhhmmss timestamps; only a strictly-newer publish is
+  // an update. plain inequality flashes backwards over dev/test builds (a
+  // desk-validated image self-reverted to the published build mid-validation)
+  // and can downgrade-loop a fleet onto stale code. non-numeric versions
+  // (dev) never self-update - flash those deliberately or stamp the build.
+  long long published = atoll(vbuf);
+  long long running = atoll(FW_VERSION);
+  if (published == 0 || running == 0 || published <= running) {
+    ESP_LOGI(TAG, "firmware current (%s vs published %s)", FW_VERSION, vbuf);
     return false;
   }
   ESP_LOGW(TAG, "update available: %s -> %s, downloading", FW_VERSION, vbuf);

@@ -21,17 +21,20 @@
 #include "cJSON.h"
 #include <time.h>
 #include "capture.h"
+#include "cmd.h"
+#include "httpserver.h"
 #include "secrets.h"
 
 void publish_mqtt_init(void);
 void publish_mqtt_stop(void);
 bool publish_mqtt_ready(void);
-int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts);
+int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails);
 const char *publish_device_name(void);
 int publish_beacons(void);
 int publish_probes(void);
 int publish_capture(const char *capid, const cap_frame_t *frames, int n);
 void publish_set_name_from_mac(const uint8_t mac[6]);
+void publish_set_ip(uint32_t ipaddr);
 bool ota_check_and_update(void);
 
 static const char *TAG = "sniffer";
@@ -54,9 +57,13 @@ static uint32_t RTC_DATA_ATTR g_conn_fails = 0;
 // while firmware is unvalidated, hitting the limit reboots into rollback.
 static uint32_t RTC_DATA_ATTR g_boots_no_publish = 0;
 static esp_reset_reason_t g_reset_reason;
+static uint32_t RTC_DATA_ATTR g_epoch_seq = 0;
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
   if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+    ip_event_got_ip_t *gi = (ip_event_got_ip_t *) data;
+    if (gi)
+      publish_set_ip(gi->ip_info.ip.addr);
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
       ESP_LOGI(TAG, "got ip via %02x:%02x:%02x:%02x:%02x:%02x ch%d rssi%d",
@@ -109,11 +116,17 @@ static uint32_t g_cap_minutes = 0;
 static bool g_cap_pending = false;
 static uint32_t RTC_DATA_ATTR g_cap_done_hash = 0;
 
+
 static uint32_t cap_id_hash(const char *s) {
   uint32_t h = 5381;
   while (*s)
     h = h * 33 + (uint8_t) *s++;
   return h;
+}
+
+static char last_fp[96] = "";
+void config_invalidate_fp(void) {
+  last_fp[0] = 0;
 }
 
 static void tracked_fetch_update(void) {
@@ -125,7 +138,6 @@ static void tracked_fetch_update(void) {
     return;
   // conditional fetch: HEAD first, compare a length+last-modified fingerprint.
   // unchanged config costs a few hundred bytes instead of the full body.
-  static char last_fp[96] = "";
   esp_http_client_set_method(h, HTTP_METHOD_HEAD);
   if (esp_http_client_open(h, 0) != ESP_OK) {
     esp_http_client_cleanup(h);
@@ -243,6 +255,17 @@ static void tracked_fetch_update(void) {
 }
 #endif
 
+static uint32_t cap_remaining_ms = 0;
+void cap_remaining_reset(void) {
+  cap_remaining_ms = 0;
+}
+
+// stay-connected mode: commanded via push. while active the device skips its
+// disconnect and keeps wifi+mqtt+http fully up - interactive access, at the
+// explicit cost of sniff coverage. expiry always returns it to duty.
+static volatile uint32_t g_stay_request_s = 0;  // set by cmd consumption
+static uint32_t g_stay_until_s = 0;             // absolute uptime-seconds deadline
+
 void app_main(void) {
   g_boot_count++;
   g_boots_no_publish++;
@@ -283,6 +306,7 @@ void app_main(void) {
 
   while (1) {
     // ---- sniff window: driver up, NOT associated, free hopping ----
+    g_epoch_seq++;
     esp_wifi_start();
     capture_reset_epoch();
     promiscuous_on();
@@ -290,7 +314,6 @@ void app_main(void) {
       // capture shift: fixed channel, frame log for target macs. segment length
       // balances continuous listening against buffer size and uplink latency -
       // flush segments of up to 4 minutes until the tasked duration expires.
-      static uint32_t cap_remaining_ms = 0;
       if (cap_remaining_ms == 0)
         cap_remaining_ms = g_cap_minutes * 60000UL;
       uint32_t seg = cap_remaining_ms < 240000UL ? cap_remaining_ms : 240000UL;
@@ -394,6 +417,8 @@ void app_main(void) {
     }
 
     if (got_ip) {
+      httpd_start_if_needed();
+      httpd_set_status(g_epoch_seq, g_conn_fails, g_uplink_fails);
       if (g_conn_fails)
         ESP_LOGI(TAG, "connect recovered after %lu failures", (unsigned long) g_conn_fails);
       g_conn_fails = 0;
@@ -420,7 +445,26 @@ void app_main(void) {
         uint32_t up_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
         time_t now = time(NULL);
         uint32_t ts = now > 1700000000 ? (uint32_t) now : 0;
-        publish_stats(up_s, (int) g_reset_reason, g_boot_count, SNIFF_MS, ts);
+        // consume pushed commands now that mqtt delivery has had its settle time
+        {
+          uint32_t mins = 0;
+          if (cmd_take_capture(g_cap_id, sizeof(g_cap_id), g_cap_macs, &g_cap_macs_n, &g_cap_channel, &g_cap_minutes)) {
+            g_cap_pending = true;
+            cap_remaining_reset();
+            ESP_LOGI(TAG, "capture tasked via push: id=%s ch%d", g_cap_id, g_cap_channel);
+          }
+          if (cmd_take_config_refresh())
+            config_invalidate_fp();
+          if (cmd_take_stay(&mins))
+            g_stay_request_s = mins * 60;
+          if (cmd_take_cancel()) {
+            g_cap_pending = false;
+            g_stay_request_s = 0;
+            g_stay_until_s = 0;
+            ESP_LOGI(TAG, "cancel consumed: capture+stay cleared");
+          }
+        }
+        publish_stats(up_s, (int) g_reset_reason, g_boot_count, SNIFF_MS, ts, g_epoch_seq, g_conn_fails);
         publish_beacons();
         publish_probes();
         if (capture_frame_count() > 0) {
@@ -460,7 +504,8 @@ void app_main(void) {
       } else {
         ESP_LOGW(TAG, "mqtt never ready, skipping publish");
       }
-      publish_mqtt_stop();
+      // mqtt intentionally NOT stopped here - stay mode needs it live.
+      // publish_mqtt_stop() runs after the stay loop, before the disconnect.
     } else {
       g_conn_fails++;
       ESP_LOGW(TAG, "no ip in %dms, skipping publish (connfails=%lu)", UPLINK_MAX_MS, (unsigned long) g_conn_fails);
@@ -477,9 +522,54 @@ void app_main(void) {
       }
     }
 
+    // ---- stay-connected mode: skip the disconnect entirely while active ----
+    if (got_ip) {
+      if (g_stay_request_s) {
+        uint32_t now_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
+        g_stay_until_s = now_s + g_stay_request_s;
+        ESP_LOGI(TAG, "stay mode: connected for %lus", (unsigned long) g_stay_request_s);
+        g_stay_request_s = 0;
+      }
+      while (g_stay_until_s) {
+        uint32_t now_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
+        if (now_s >= g_stay_until_s) {
+          g_stay_until_s = 0;
+          cmd_set_stay_active(0);
+          ESP_LOGI(TAG, "stay mode expired, resuming duty cycle");
+          break;
+        }
+        cmd_set_stay_active(g_stay_until_s - now_s);
+        httpd_set_status(g_epoch_seq, g_conn_fails, g_uplink_fails);
+        vTaskDelay(pdMS_TO_TICKS(500));
+        // live command service - this is the point of stay mode
+        uint32_t mins = 0;
+        if (cmd_take_stay(&mins)) {
+          g_stay_until_s = now_s + mins * 60;
+          ESP_LOGI(TAG, "stay extended: %lus more", (unsigned long) (mins * 60));
+        }
+        if (cmd_take_cancel()) {
+          g_stay_until_s = 0;
+          g_cap_pending = false;
+          cmd_set_stay_active(0);
+          ESP_LOGI(TAG, "stay cancelled by command");
+          break;
+        }
+        if (cmd_take_config_refresh()) {
+#ifdef OTA_HOST
+          config_invalidate_fp();
+          tracked_fetch_update();
+#endif
+        }
+        // capture tasked mid-stay: queued state is consumed at the next uplink
+        // publish like any other tasking - nothing to do here
+      }
+    }
+
+    publish_mqtt_stop();
     esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(600));  // deauth needs airtime or the ap keeps stale state
     esp_wifi_stop();
+    httpd_stop_if_running();
     // note: esp_wifi_restore() here breaks the next connect outright - the driver
     // loses more state than the config re-set restores. marauder can afford it
     // because it never connects; we cannot.
