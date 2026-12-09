@@ -328,6 +328,9 @@ void capture_mode_begin(const uint8_t macs[][6], int nmacs, uint8_t channel) {
 int capture_frame_count(void) { return g_capframes_n; }
 const cap_frame_t *capture_frames(void) { return g_capframes; }
 void capture_mode_reset(void) { g_capmode = false; g_capframes_n = 0; }
+// end of a capture segment: stop diverting frames so normal epoch stats
+// resume, but keep the buffer intact for the uplink flush that follows.
+void capture_mode_stop(void) { g_capmode = false; }
 bool capture_mode_active(void) { return g_capmode; }
 
 // called from rx cb for every frame when capture mode is on. returns true if

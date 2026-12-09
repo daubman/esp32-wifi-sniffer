@@ -122,4 +122,5 @@ void capture_mode_begin(const uint8_t macs[][6], int nmacs, uint8_t channel);
 int capture_frame_count(void);
 const cap_frame_t *capture_frames(void);
 void capture_mode_reset(void);
+void capture_mode_stop(void);
 bool capture_mode_active(void);
