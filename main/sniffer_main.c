@@ -114,6 +114,7 @@ static int g_cap_macs_n = 0;
 static uint8_t g_cap_channel = 0;
 static uint32_t g_cap_minutes = 0;
 static bool g_cap_pending = false;
+static bool g_cap_flush_pending = false;  // capture completed - report even if zero frames
 static uint32_t RTC_DATA_ATTR g_cap_done_hash = 0;
 
 
@@ -328,10 +329,14 @@ void app_main(void) {
           break;
         }
       }
+      // segment over: stop diverting frames even if the buffer is empty, so a
+      // zero-frame capture never leaves the rx path permanently hijacked.
+      capture_mode_stop();
       cap_remaining_ms -= waited < cap_remaining_ms ? waited : cap_remaining_ms;
       if (cap_remaining_ms == 0) {
         g_cap_done_hash = cap_id_hash(g_cap_id);
         g_cap_pending = false;
+        g_cap_flush_pending = true;
         ESP_LOGI(TAG, "capture %s complete, id marked done", g_cap_id);
       }
     } else {
@@ -467,10 +472,11 @@ void app_main(void) {
         publish_stats(up_s, (int) g_reset_reason, g_boot_count, SNIFF_MS, ts, g_epoch_seq, g_conn_fails);
         publish_beacons();
         publish_probes();
-        if (capture_frame_count() > 0) {
+        if (capture_frame_count() > 0 || g_cap_flush_pending) {
           int chunks = publish_capture(g_cap_id, capture_frames(), capture_frame_count());
           ESP_LOGI(TAG, "capture uploaded: %d frames in %d chunks", capture_frame_count(), chunks);
           capture_mode_reset();
+          g_cap_flush_pending = false;
         }
         ESP_LOGI(TAG, "published epoch");
         published_ok = true;
