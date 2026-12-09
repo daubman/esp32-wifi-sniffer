@@ -36,7 +36,7 @@ bool ota_check_and_update(void);
 static const char *TAG = "sniffer";
 
 #define SNIFF_MS 24000
-#define UPLINK_MAX_MS 16000
+#define UPLINK_MAX_MS 28000
 #define HOP_MS 250
 #define PUBLISH_SETTLE_MS 1200
 
@@ -45,6 +45,10 @@ static EventGroupHandle_t g_events;
 
 static uint32_t RTC_DATA_ATTR g_boot_count = 0;
 static uint32_t RTC_DATA_ATTR g_uplink_fails = 0;
+// consecutive connect failures (no ip). drives uplink backoff: rapid re-auth
+// churn after abrupt disconnects is what keeps ap-side stale state fresh -
+// the ap can only age it out if we stop prodding.
+static uint32_t RTC_DATA_ATTR g_conn_fails = 0;
 // consecutive boots that never reached a publish - crash/hang loop detector.
 // while firmware is unvalidated, hitting the limit reboots into rollback.
 static uint32_t RTC_DATA_ATTR g_boots_no_publish = 0;
@@ -52,6 +56,10 @@ static esp_reset_reason_t g_reset_reason;
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
   if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+      ESP_LOGI(TAG, "got ip via %02x:%02x:%02x:%02x:%02x:%02x ch%d rssi%d",
+               ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5], ap.primary, ap.rssi);
     xEventGroupSetBits(g_events, GOT_IP_BIT);
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *) data;
@@ -201,13 +209,27 @@ void app_main(void) {
     capture_reset_epoch();
     promiscuous_on();
     xTaskCreate(hop_task, "hop", 2048, NULL, 5, &hopper);
-    ESP_LOGI(TAG, "sniff window start");
-    vTaskDelay(pdMS_TO_TICKS(SNIFF_MS));
+    uint32_t backoff_ms = 0;
+    if (g_conn_fails > 0) {
+      backoff_ms = 15000UL * (1UL << (g_conn_fails > 4 ? 4 : g_conn_fails));
+      if (backoff_ms > 240000)
+        backoff_ms = 240000;
+    }
+    uint32_t sniff_ms = SNIFF_MS + backoff_ms;
+    ESP_LOGI(TAG, "sniff window start (%lums, connfails=%lu)", (unsigned long) sniff_ms, (unsigned long) g_conn_fails);
+    vTaskDelay(pdMS_TO_TICKS(sniff_ms));
     if (hopper) {
       vTaskDelete(hopper);
       hopper = NULL;
     }
     esp_wifi_set_promiscuous(false);
+    // measured on desk soak: after a promiscuous hopping window the sta-mode rx
+    // path is deaf - scan finds nothing even with beacons at -40, pinned auth
+    // expires. cycling the driver fully (stop+start) gives the connect path a
+    // clean radio instead of inheriting whatever promiscuous leaves behind.
+    esp_wifi_stop();
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_wifi_start();
 
     // ---- uplink window: associate, publish, disconnect ----
     ESP_LOGI(TAG, "uplink window start, cb=%lu drops=%lu heap=%lu minheap=%lu",
@@ -232,15 +254,9 @@ void app_main(void) {
     // scan is unreliable after a promiscuous hopping window (no_ap_found even
     // with loud beacons) - but the sniff data itself says exactly where the
     // strongest copy of our ssid lives. pin bssid+channel, skip scanning.
-    uint8_t pin_bssid[6];
-    uint8_t pin_ch;
-    if (capture_strongest_ap(WIFI_SSID, pin_bssid, &pin_ch)) {
-      memcpy(wc.sta.bssid, pin_bssid, 6);
-      wc.sta.bssid_set = 1;
-      wc.sta.channel = pin_ch;
-      ESP_LOGI(TAG, "pinning %02x:%02x:%02x:%02x:%02x:%02x ch%d from survey",
-               pin_bssid[0], pin_bssid[1], pin_bssid[2], pin_bssid[3], pin_bssid[4], pin_bssid[5], pin_ch);
-    }
+    // scan-first: measured on the desk soak, pinned connects fail ~every time
+    // while scan connects succeed within seconds - the original scan-deafness
+    // theory was backwards on this hardware. survey data stays publish-only.
     esp_wifi_set_config(WIFI_IF_STA, &wc);
     bool published_ok = false;
     xEventGroupClearBits(g_events, GOT_IP_BIT);
@@ -259,7 +275,13 @@ void app_main(void) {
       waited += 500;
       if (!retried && waited >= 6000) {
         retried = true;
-        ESP_LOGW(TAG, "no ip after 6s, retrying connect");
+        // second attempt drops the bssid/channel pin - if the pin data is
+        // wrong the first try can never succeed, and a scan connect costs
+        // nothing but a little time we already budgeted.
+        wc.sta.bssid_set = 0;
+        wc.sta.channel = 0;
+        esp_wifi_set_config(WIFI_IF_STA, &wc);
+        ESP_LOGW(TAG, "no ip after 6s, retrying connect (scan, no pin)");
         crc = esp_wifi_connect();
         if (crc != ESP_OK)
           ESP_LOGW(TAG, "retry esp_wifi_connect rc=%s", esp_err_to_name(crc));
@@ -267,6 +289,9 @@ void app_main(void) {
     }
 
     if (got_ip) {
+      if (g_conn_fails)
+        ESP_LOGI(TAG, "connect recovered after %lu failures", (unsigned long) g_conn_fails);
+      g_conn_fails = 0;
       static bool sntp_started = false;
       if (!sntp_started) {
         sntp_started = true;
@@ -316,7 +341,9 @@ void app_main(void) {
         bool updated = ota_check_and_update();
         tracked_fetch_update();
         if (updated) {
-          vTaskDelay(pdMS_TO_TICKS(500));
+          publish_mqtt_stop();
+          esp_wifi_disconnect();
+          vTaskDelay(pdMS_TO_TICKS(700));  // let the deauth reach the ap before the radio dies
           esp_restart();
         }
 #endif
@@ -325,7 +352,8 @@ void app_main(void) {
       }
       publish_mqtt_stop();
     } else {
-      ESP_LOGW(TAG, "no ip in %dms, skipping publish", UPLINK_MAX_MS);
+      g_conn_fails++;
+      ESP_LOGW(TAG, "no ip in %dms, skipping publish (connfails=%lu)", UPLINK_MAX_MS, (unsigned long) g_conn_fails);
     }
     // self-healing: a firmware that cannot reach the network cannot be ota-rescued.
     // after enough consecutive failures, reboot - with rollback enabled the
@@ -340,7 +368,7 @@ void app_main(void) {
     }
 
     esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(300));
+    vTaskDelay(pdMS_TO_TICKS(600));  // deauth needs airtime or the ap keeps stale state
     esp_wifi_stop();
     // note: esp_wifi_restore() here breaks the next connect outright - the driver
     // loses more state than the config re-set restores. marauder can afford it
