@@ -11,6 +11,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_netif.h"
 #include "nvs_flash.h"
 #include "esp_ota_ops.h"
@@ -209,7 +210,9 @@ void app_main(void) {
     esp_wifi_set_promiscuous(false);
 
     // ---- uplink window: associate, publish, disconnect ----
-    ESP_LOGI(TAG, "uplink window start, cb=%lu drops=%lu", (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.drops);
+    ESP_LOGI(TAG, "uplink window start, cb=%lu drops=%lu heap=%lu minheap=%lu",
+             (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.drops,
+             (unsigned long) esp_get_free_heap_size(), (unsigned long) esp_get_minimum_free_heap_size());
     {
       int shown = 0;
       for (int i = 0; i < MAX_BEACONS && shown < 10; i++) {
