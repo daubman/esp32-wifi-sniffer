@@ -1,6 +1,14 @@
 #include "capture.h"
 #include "secrets.h"
 #include "mqtt_client.h"
+#ifdef __has_include
+#if __has_include("version.h")
+#include "version.h"
+#endif
+#endif
+#ifndef FW_VERSION
+#define FW_VERSION "dev"
+#endif
 #include "esp_log.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,9 +83,9 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
   char *j = malloc(cap);
   if (!j)
     return -1;
-  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"ch\":[",
+  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"ch\":[",
                    (unsigned long) uptime_s, rr, (unsigned long) boots, (unsigned long) sniff_ms,
-                   (unsigned long) ts, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
+                   (unsigned long) ts, FW_VERSION, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
   for (int c = 1; c <= MAX_CHANNEL; c++) {
     int avg = g_cap.rssi_n[c] ? (int) (g_cap.rssi_sum[c] / g_cap.rssi_n[c]) : 0;
     int navg = g_cap.noise_n[c] ? (int) (g_cap.noise_sum[c] / (int32_t) g_cap.noise_n[c]) : 0;
