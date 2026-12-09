@@ -98,6 +98,28 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type);
 // ie detail ssids - full hex captured for these
 bool capture_wants_detail(const char *ssid);
 
+// capture mode: fixed-channel frame log for tasking via tracked.json.
+// compact ring buffer - batch-published over mqtt during uplink windows.
+typedef struct {
+  uint32_t ms;      // millis since capture start
+  uint8_t type;     // 0 mgmt, 1 ctrl, 2 data
+  uint8_t subtype;  // 802.11 subtype (mgmt) or 0
+  int8_t rssi;
+  uint8_t channel;
+  uint16_t len;
+  uint8_t tx[6];
+  uint8_t rx[6];
+} cap_frame_t;
+#define CAP_MAX_FRAMES 1200
+
 // replace the tracked-mac config list. persists across epochs in ram.
 void capture_set_tracked(const uint8_t macs[][6], int n);
 int capture_tracked_count(void);
+
+// capture-mode interface. capture_run() parks the radio on ch and logs frames
+// involving any of macs for duration_ms, then returns. buffer is global.
+void capture_mode_begin(const uint8_t macs[][6], int nmacs, uint8_t channel);
+int capture_frame_count(void);
+const cap_frame_t *capture_frames(void);
+void capture_mode_reset(void);
+bool capture_mode_active(void);

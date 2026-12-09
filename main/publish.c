@@ -201,3 +201,46 @@ int publish_probes(void) {
   free(j);
   return rc;
 }
+
+// upload a capture buffer in chunks. topic: sniffer/<dev>/capture
+// each message: {"id":"..","seq":n,"last":0/1,"frames":[[ms,type,sub,rssi,ch,len,"tx","rx"],...]}
+int publish_capture(const char *capid, const cap_frame_t *frames, int n) {
+  if (!publish_mqtt_ready())
+    return 0;
+  char topic[96];
+  snprintf(topic, sizeof(topic), "sniffer/%s/capture", publish_device_name());
+  int sent = 0;
+  int seq = 0;
+  while (sent < n || (n == 0 && seq == 0)) {
+    char buf[3600];
+    int off = snprintf(buf, sizeof(buf), "{\"id\":\"%s\",\"seq\":%d,", capid, seq);
+    int chunk = 0;
+    off += snprintf(buf + off, sizeof(buf) - off, "\"frames\":[");
+    while (sent + chunk < n) {
+      const cap_frame_t *f = &frames[sent + chunk];
+      char rec[128];
+      int rl = snprintf(rec, sizeof(rec), "%s[%lu,%u,%u,%d,%u,%u,\"%02x%02x%02x%02x%02x%02x\",\"%02x%02x%02x%02x%02x%02x\"]",
+                        chunk ? "," : "",
+                        (unsigned long) f->ms, f->type, f->subtype, f->rssi, f->channel, f->len,
+                        f->tx[0], f->tx[1], f->tx[2], f->tx[3], f->tx[4], f->tx[5],
+                        f->rx[0], f->rx[1], f->rx[2], f->rx[3], f->rx[4], f->rx[5]);
+      if (off + rl > (int) sizeof(buf) - 40)
+        break;
+      memcpy(buf + off, rec, rl);
+      off += rl;
+      chunk++;
+    }
+    sent += chunk;
+    int last = sent >= n;
+    off += snprintf(buf + off, sizeof(buf) - off, "],\"last\":%d}", last);
+    esp_mqtt_client_publish(g_client, topic, buf, off, 0, 0);
+    seq++;
+    vTaskDelay(pdMS_TO_TICKS(120));  // broker + tcp pacing
+    if (n == 0)
+      break;
+    if (chunk == 0)
+      break;  // safety: a single frame must always fit
+  }
+  return seq;
+}
+

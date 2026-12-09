@@ -306,8 +306,69 @@ static uint8_t ap_channel_of(const uint8_t *bssid) {
   return 0;
 }
 
+
+// ---- capture mode: fixed-channel frame log for server-tasked debugging ----
+static cap_frame_t g_capframes[CAP_MAX_FRAMES];
+static int g_capframes_n = 0;
+static uint8_t g_capmacs[MAX_TRACKED][6];
+static int g_capmacs_n = 0;
+static bool g_capmode = false;
+static uint32_t g_cap_t0 = 0;
+
+void capture_mode_begin(const uint8_t macs[][6], int nmacs, uint8_t channel) {
+  g_capframes_n = 0;
+  g_capmacs_n = nmacs > MAX_TRACKED ? MAX_TRACKED : nmacs;
+  for (int i = 0; i < g_capmacs_n; i++)
+    memcpy(g_capmacs[i], macs[i], 6);
+  g_capmode = true;
+  g_cap_t0 = xTaskGetTickCount() * portTICK_PERIOD_MS;
+  esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+}
+
+int capture_frame_count(void) { return g_capframes_n; }
+const cap_frame_t *capture_frames(void) { return g_capframes; }
+void capture_mode_reset(void) { g_capmode = false; g_capframes_n = 0; }
+bool capture_mode_active(void) { return g_capmode; }
+
+// called from rx cb for every frame when capture mode is on. returns true if
+// the frame involved a capture target (and was logged).
+static bool capture_log_frame(const wifi_promiscuous_pkt_t *pkt, uint8_t type) {
+  if (!g_capmode || g_capframes_n >= CAP_MAX_FRAMES)
+    return false;
+  const uint8_t *f = pkt->payload;
+  if (pkt->rx_ctrl.sig_len < 24)
+    return false;
+  uint8_t type_sub = f[0];
+  const uint8_t *rx = f + 4;
+  const uint8_t *tx = f + 10;
+  const uint8_t *a3 = f + 16;
+  bool hit = false;
+  for (int i = 0; i < g_capmacs_n; i++) {
+    if (memcmp(tx, g_capmacs[i], 6) == 0 || memcmp(rx, g_capmacs[i], 6) == 0 || memcmp(a3, g_capmacs[i], 6) == 0) {
+      hit = true;
+      break;
+    }
+  }
+  if (!hit)
+    return false;
+  cap_frame_t *r = &g_capframes[g_capframes_n++];
+  r->ms = xTaskGetTickCount() * portTICK_PERIOD_MS - g_cap_t0;
+  r->type = type == WIFI_PKT_MGMT ? 0 : type == WIFI_PKT_CTRL ? 1 : 2;
+  r->subtype = (type_sub >> 4) & 0xF;
+  r->rssi = pkt->rx_ctrl.rssi;
+  r->channel = pkt->rx_ctrl.channel;
+  r->len = pkt->rx_ctrl.sig_len;
+  memcpy(r->tx, tx, 6);
+  memcpy(r->rx, rx, 6);
+  return true;
+}
+
 void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
   g_cap.cb_hits++;
+  if (g_capmode) {
+    capture_log_frame((const wifi_promiscuous_pkt_t *) buf, type);
+    return;  // capture mode: frame log only, no epoch stats
+  }
   if (buf == NULL)
     return;
   const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *) buf;

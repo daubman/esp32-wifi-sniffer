@@ -30,6 +30,7 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
 const char *publish_device_name(void);
 int publish_beacons(void);
 int publish_probes(void);
+int publish_capture(const char *capid, const cap_frame_t *frames, int n);
 void publish_set_name_from_mac(const uint8_t mac[6]);
 bool ota_check_and_update(void);
 
@@ -98,6 +99,23 @@ static void promiscuous_on(void) {
 // {"global": ["aa:bb:.."], "devices": {"sniffer-xxxxxx": ["cc:dd:.."]}}
 // a device watches the union of global plus its own entry. missing file or
 // fetch failure just keeps the previous list - nonfatal by design.
+// capture tasking state, filled by tracked_fetch_update when config changes
+#define CAP_ID_LEN 24
+static char g_cap_id[CAP_ID_LEN];
+static uint8_t g_cap_macs[MAX_TRACKED][6];
+static int g_cap_macs_n = 0;
+static uint8_t g_cap_channel = 0;
+static uint32_t g_cap_minutes = 0;
+static bool g_cap_pending = false;
+static uint32_t RTC_DATA_ATTR g_cap_done_hash = 0;
+
+static uint32_t cap_id_hash(const char *s) {
+  uint32_t h = 5381;
+  while (*s)
+    h = h * 33 + (uint8_t) *s++;
+  return h;
+}
+
 static void tracked_fetch_update(void) {
   char url[128];
   snprintf(url, sizeof(url), "http://%s:8088/tracked.json", OTA_HOST);
@@ -105,6 +123,29 @@ static void tracked_fetch_update(void) {
   esp_http_client_handle_t h = esp_http_client_init(&vc);
   if (!h)
     return;
+  // conditional fetch: HEAD first, compare a length+last-modified fingerprint.
+  // unchanged config costs a few hundred bytes instead of the full body.
+  static char last_fp[96] = "";
+  esp_http_client_set_method(h, HTTP_METHOD_HEAD);
+  if (esp_http_client_open(h, 0) != ESP_OK) {
+    esp_http_client_cleanup(h);
+    return;
+  }
+  esp_http_client_fetch_headers(h);
+  char fp[96];
+  char *lm = NULL;
+  int clen = esp_http_client_get_content_length(h);
+  // last-modified header value if present - strongest cheap fingerprint
+  char lmbuf[48] = "";
+  if (esp_http_client_get_header(h, "Last-Modified", &lm) == ESP_OK && lm)
+    strlcpy(lmbuf, lm, sizeof(lmbuf));
+  esp_http_client_close(h);
+  snprintf(fp, sizeof(fp), "%d:%s", clen, lmbuf);
+  if (fp[0] && strcmp(fp, last_fp) == 0) {
+    esp_http_client_cleanup(h);
+    return;  // unchanged - skip the body entirely
+  }
+  esp_http_client_set_method(h, HTTP_METHOD_GET);
   if (esp_http_client_open(h, 0) != ESP_OK) {
     esp_http_client_cleanup(h);
     return;
@@ -157,7 +198,44 @@ static void tracked_fetch_update(void) {
       }
     }
   }
+  // capture tasking: {"capture": {"id":"tag","device":"name|all","macs":[...],"channel":N,"minutes":M}}
+  cJSON *cap = cJSON_GetObjectItem(root, "capture");
+  if (cJSON_IsObject(cap)) {
+    cJSON *cid = cJSON_GetObjectItem(cap, "id");
+    cJSON *cdev = cJSON_GetObjectItem(cap, "device");
+    cJSON *cch = cJSON_GetObjectItem(cap, "channel");
+    cJSON *cmin = cJSON_GetObjectItem(cap, "minutes");
+    cJSON *cmacs = cJSON_GetObjectItem(cap, "macs");
+    const char *ids = cJSON_IsString(cid) ? cid->valuestring : "";
+    const char *devs = cJSON_IsString(cdev) ? cdev->valuestring : "";
+    bool for_us = strcmp(devs, "all") == 0 || strcmp(devs, publish_device_name()) == 0;
+    if (for_us && ids[0] && cap_id_hash(ids) != g_cap_done_hash && cJSON_IsArray(cmacs)) {
+      int cm = 0;
+      cJSON *it;
+      cJSON_ArrayForEach(it, cmacs) {
+        if (cm >= MAX_TRACKED)
+          break;
+        if (!cJSON_IsString(it))
+          continue;
+        unsigned int b[6];
+        if (sscanf(it->valuestring, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+          for (int x = 0; x < 6; x++)
+            g_cap_macs[cm][x] = (uint8_t) b[x];
+          cm++;
+        }
+      }
+      if (cm > 0) {
+        strlcpy(g_cap_id, ids, sizeof(g_cap_id));
+        g_cap_macs_n = cm;
+        g_cap_channel = cJSON_IsNumber(cch) ? (uint8_t) cch->valueint : 6;
+        g_cap_minutes = cJSON_IsNumber(cmin) ? (uint32_t) cmin->valueint : 15;
+        g_cap_pending = true;
+        ESP_LOGI(TAG, "capture tasked: id=%s macs=%d ch%d %lumin", g_cap_id, cm, g_cap_channel, (unsigned long) g_cap_minutes);
+      }
+    }
+  }
   cJSON_Delete(root);
+  strlcpy(last_fp, fp, sizeof(last_fp));
   if (n > 0) {
     capture_set_tracked((const uint8_t (*)[6]) macs, n);
     ESP_LOGI(TAG, "tracked-macs updated: %d entries", n);
@@ -208,6 +286,32 @@ void app_main(void) {
     esp_wifi_start();
     capture_reset_epoch();
     promiscuous_on();
+    if (g_cap_pending) {
+      // capture shift: fixed channel, frame log for target macs. segment length
+      // balances continuous listening against buffer size and uplink latency -
+      // flush segments of up to 4 minutes until the tasked duration expires.
+      static uint32_t cap_remaining_ms = 0;
+      if (cap_remaining_ms == 0)
+        cap_remaining_ms = g_cap_minutes * 60000UL;
+      uint32_t seg = cap_remaining_ms < 240000UL ? cap_remaining_ms : 240000UL;
+      ESP_LOGI(TAG, "capture segment: %lums on ch%d (remaining %lums)", (unsigned long) seg, g_cap_channel, (unsigned long) cap_remaining_ms);
+      capture_mode_begin((const uint8_t (*)[6]) g_cap_macs, g_cap_macs_n, g_cap_channel);
+      uint32_t waited = 0;
+      while (waited < seg) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        waited += 1000;
+        if (capture_frame_count() >= CAP_MAX_FRAMES - 20) {
+          ESP_LOGW(TAG, "capture buffer near full, flushing early");
+          break;
+        }
+      }
+      cap_remaining_ms -= waited < cap_remaining_ms ? waited : cap_remaining_ms;
+      if (cap_remaining_ms == 0) {
+        g_cap_done_hash = cap_id_hash(g_cap_id);
+        g_cap_pending = false;
+        ESP_LOGI(TAG, "capture %s complete, id marked done", g_cap_id);
+      }
+    } else {
     xTaskCreate(hop_task, "hop", 2048, NULL, 5, &hopper);
     uint32_t backoff_ms = 0;
     if (g_conn_fails > 0) {
@@ -218,6 +322,7 @@ void app_main(void) {
     uint32_t sniff_ms = SNIFF_MS + backoff_ms;
     ESP_LOGI(TAG, "sniff window start (%lums, connfails=%lu)", (unsigned long) sniff_ms, (unsigned long) g_conn_fails);
     vTaskDelay(pdMS_TO_TICKS(sniff_ms));
+    }  // end normal sniff window (capture shift replaces it when tasked)
     if (hopper) {
       vTaskDelete(hopper);
       hopper = NULL;
@@ -318,6 +423,11 @@ void app_main(void) {
         publish_stats(up_s, (int) g_reset_reason, g_boot_count, SNIFF_MS, ts);
         publish_beacons();
         publish_probes();
+        if (capture_frame_count() > 0) {
+          int chunks = publish_capture(g_cap_id, capture_frames(), capture_frame_count());
+          ESP_LOGI(TAG, "capture uploaded: %d frames in %d chunks", capture_frame_count(), chunks);
+          capture_mode_reset();
+        }
         ESP_LOGI(TAG, "published epoch");
         published_ok = true;
         g_uplink_fails = 0;
