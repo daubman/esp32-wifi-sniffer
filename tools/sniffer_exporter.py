@@ -57,7 +57,11 @@ def render():
             tl = '%s,mac="%s",channel="%d"' % (lbl, esc(t.get("m", "")), t.get("ch", 0))
             out.append('sniffer_talker_airtime_us{%s} %d' % (tl, t.get("air", 0)))
             out.append('sniffer_talker_frames{%s} %d' % (tl, t.get("f", 0)))
+            out.append('sniffer_talker_retries{%s} %d' % (tl, t.get("r", 0)))
             out.append('sniffer_talker_rssi_max{%s} %d' % (tl, t.get("rssi", 0)))
+        for d in s.get("dea", []):
+            dl = '%s,target="%s",source="%s"' % (lbl, esc(d.get("t", "")), esc(d.get("s", "")))
+            out.append('sniffer_deauth_target_count{%s} %d' % (dl, d.get("n", 0)))
         b = topics.get("beacons")
         if b:
             for ap_ in b.get("aps", []):

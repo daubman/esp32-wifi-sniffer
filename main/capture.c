@@ -265,7 +265,7 @@ static uint32_t estimate_airtime_us(const wifi_pkt_rx_ctrl_t *rx) {
   return 20 + payload_us;
 }
 
-static void track_talker(const uint8_t *mac, uint8_t rxch, int8_t rssi, uint32_t airtime) {
+static void track_talker(const uint8_t *mac, uint8_t rxch, int8_t rssi, uint32_t airtime, bool retry) {
   talker_entry_t *e = NULL;
   talker_entry_t *free_slot = NULL;
   talker_entry_t *weakest = NULL;
@@ -290,10 +290,45 @@ static void track_talker(const uint8_t *mac, uint8_t rxch, int8_t rssi, uint32_t
     e->rssi_max = -127;
   }
   e->frames++;
+  if (retry)
+    e->retries++;
   e->airtime_us += airtime;
   e->channel = rxch;
   if (rssi > e->rssi_max)
     e->rssi_max = rssi;
+}
+
+// deauth/disassoc attribution - victim-keyed table, source mac of latest seen.
+// victim is the diagnostic; a victim hammered across epochs is either being
+// evicted by its ap or attacked, and the source mac discriminates.
+static void track_deauth(const uint8_t *target, const uint8_t *source) {
+  if (!target)
+    return;
+  deauth_entry_t *e = NULL;
+  deauth_entry_t *free_slot = NULL;
+  deauth_entry_t *weakest = NULL;
+  for (int i = 0; i < MAX_DEAUTH; i++) {
+    deauth_entry_t *t = &g_cap.deauths_attr[i];
+    if (t->used && memcmp(t->target, target, 6) == 0) {
+      e = t;
+      break;
+    }
+    if (!t->used && free_slot == NULL)
+      free_slot = t;
+    if (weakest == NULL || t->count < weakest->count)
+      weakest = t;
+  }
+  if (e == NULL) {
+    e = free_slot ? free_slot : weakest;
+    if (e == NULL)
+      return;
+    memset(e, 0, sizeof(*e));
+    e->used = true;
+    memcpy(e->target, target, 6);
+  }
+  if (source)
+    memcpy(e->source, source, 6);
+  e->count++;
 }
 
 // advertised channel for a transmitting bssid, if the beacon survey knows it.
@@ -414,7 +449,7 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     if (g_tracked_n > 0 && (tx || rx1))
       track_frame(tx, rx1, rssi, airtime, retry);
     if (tx)
-      track_talker(tx, rxch, rssi, airtime);
+      track_talker(tx, rxch, rssi, airtime, retry);
     // channel attribution refinement: when the transmitter is a surveyed ap
     // whose advertised channel is known, the frame really occupies that
     // channel even if bleed put it in this dwell. move retry+airtime accounting.
@@ -450,8 +485,10 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     handle_beacon(pkt, rxch, rssi);
   else if (subtype == 4)
     handle_probe_req(pkt, rxch, rssi);
-  else if (subtype == 12 || subtype == 10)  // deauth, disassoc - div counts these for a reason
+  else if (subtype == 12 || subtype == 10) {  // deauth, disassoc - div counts these for a reason
     g_cap.deauths[rxch]++;
+    track_deauth(frame + 4, frame + 10);
+  }
 }
 
 // strongest heard beacon for ssid - lets the uplink window skip scanning entirely
