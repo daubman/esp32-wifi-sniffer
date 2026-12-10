@@ -11,6 +11,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_netif.h"
 #include "nvs_flash.h"
@@ -59,6 +60,16 @@ static uint32_t RTC_DATA_ATTR g_conn_fails = 0;
 static uint32_t RTC_DATA_ATTR g_boots_no_publish = 0;
 static esp_reset_reason_t g_reset_reason;
 static uint32_t RTC_DATA_ATTR g_epoch_seq = 0;
+
+// boot-relative uptime in seconds. the esp32-s3 systimer freewheels across
+// software resets (panic, esp_restart, en-pin), so tick-derived "uptime" is
+// time since deep power loss, not since boot. the baseline lives in bss,
+// which every reset zeroes - subtracting it recovers true boot age.
+static int64_t g_boot_t0_us;
+static inline uint32_t boot_up_s(void) {
+  int64_t d = esp_timer_get_time() - g_boot_t0_us;
+  return d > 0 ? (uint32_t) (d / 1000000) : 0;
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
   if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -280,6 +291,7 @@ static volatile uint32_t g_stay_request_s = 0;  // set by cmd consumption
 static uint32_t g_stay_until_s = 0;             // absolute uptime-seconds deadline
 
 void app_main(void) {
+  g_boot_t0_us = esp_timer_get_time();
   g_boot_count++;
   g_boots_no_publish++;
   g_reset_reason = esp_reset_reason();
@@ -470,7 +482,7 @@ void app_main(void) {
       }
       if (publish_mqtt_ready()) {
         vTaskDelay(pdMS_TO_TICKS(PUBLISH_SETTLE_MS / 4));
-        uint32_t up_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
+        uint32_t up_s = boot_up_s();
         time_t now = time(NULL);
         uint32_t ts = now > 1700000000 ? (uint32_t) now : 0;
         // consume pushed commands now that mqtt delivery has had its settle time
@@ -492,7 +504,7 @@ void app_main(void) {
             ESP_LOGI(TAG, "cancel consumed: capture+stay cleared");
           }
         }
-        publish_stats(up_s, (int) g_reset_reason, g_boot_count, SNIFF_MS, ts, g_epoch_seq, g_conn_fails);
+        publish_stats(up_s, (int) g_reset_reason, blackbox_boot_seq(), SNIFF_MS, ts, g_epoch_seq, g_conn_fails);
         publish_beacons();
         publish_probes();
         if (capture_frame_count() > 0 || g_cap_flush_pending) {
@@ -611,7 +623,7 @@ void app_main(void) {
     blackbox_flush();
     {
       static uint32_t last_hb_up = 0;
-      uint32_t up_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
+      uint32_t up_s = boot_up_s();
       if (up_s - last_hb_up >= 300 || (last_hb_up == 0 && up_s >= 60)) {
         last_hb_up = up_s;
         blackbox_heartbeat(up_s);

@@ -23,3 +23,4 @@ void blackbox_boot(int reset_reason);
 void blackbox_event(uint8_t type, uint8_t reason, int8_t rssi, uint8_t channel);
 void blackbox_heartbeat(uint32_t uptime_s);
 void blackbox_flush(void);
+uint32_t blackbox_boot_seq(void);
