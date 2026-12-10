@@ -20,6 +20,17 @@ carries the console and the DTR/RTS reset lines. esptool's `hard resetting via
 RTS pin` does NOT propagate through the native port - a freshly flashed board
 often sits in download mode until power-cycled or reset through the bridge.
 
+Per-board inventory as measured (update when a new board is opened):
+
+| board | flash | silicon batch | notes |
+|---|---|---|---|
+| sniffer-0f3920 (kasa strip) | 16MB | 68:b6:b3 | fleet anchor, longest healthy runtime |
+| sniffer-338db0 | 16MB | 30:ed:a0 | validation hero board |
+| sniffer-33d128 | 8MB, boya flash | 68:b6:b3 | first known 8MB unit - never booted a 16MB image |
+| sniffer-33d4c4 | 8MB | 68:b6:b3 | second 8MB unit - same boot-loop-until-universal-build history |
+| sniffer-1a3a20 | unverified | ? | check spi_flash line at next console attach |
+| sniffer-20bb9c | unverified | ? | check spi_flash line at next console attach |
+
 ## The crash taxonomy - symptom to cause
 
 | symptom in evidence | cause | discriminator |
@@ -52,6 +63,34 @@ often sits in download mode until power-cycled or reset through the bridge.
    are the default signature of this platform even on a crash-looping board.
    The honest stability signal is the blackbox boot sequence and lifetime
    panic counter, or uptime computed the bss-baseline way.
+
+## Position verification and Omada access
+
+Verifying a deployed board is actually where you think it is:
+
+1. **Do not use Omada client-list snapshots for sniffers.** They associate
+   only ~10s per 90s publish cycle, so a snapshot shows NOT ASSOCIATED ~85%
+   of the time even for a perfectly healthy board. Snapshots are only useful
+   as positive evidence (an association proves presence), never as negative
+   evidence.
+2. **Use the boards' own beacon surveys.** `sniffer_beacon_rssi_max` in
+   VictoriaMetrics carries per-bssid/per-ssid RSSI labels - what each board
+   hears, at full strength, every cycle. Map bssids to APs with
+   `tools/omada_query.py aps`, then compare which AP dominates at the board
+   versus which AP should dominate at the intended position. The house 2.4
+   GHz map (2026-12): EAP787-Main ch6 base a8:29:48:eb:42:50, EAP772-Upstairs
+   ch11 base 20:23:51:91:9e:f0, EAP723-Gym ch1 base 58:d8:12:f7:e1:db; each
+   ssid gets a derived bssid with the locally-administered bit flipped
+   (e.g. ae vs a8). Verify against the live controller before trusting this
+   table - APs get swapped.
+3. **Exterior positions read as uniform attenuation** - every indoor AP drops
+   ~10-20 dB versus interior positions. If one AP is weak and others strong,
+   the board is probably inside near the strong ones, not outside.
+
+Omada access mechanics live in `tools/omada_query.py` (auth, headers,
+macvlan reachability constraint, result-shape quirks) - read its docstring
+before writing anything new against the controller. It must run on the
+inspiron or another host that can route to 192.168.7.11.
 
 ## Detection playbook - cheapest truth first
 
