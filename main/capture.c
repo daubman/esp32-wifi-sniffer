@@ -424,6 +424,13 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
       if (apch >= 1 && apch <= MAX_CHANNEL && apch != rxch) {
         g_cap.airtime_us[rxch] -= airtime < g_cap.airtime_us[rxch] ? airtime : g_cap.airtime_us[rxch];
         g_cap.airtime_us[apch] += airtime;
+        // the frame count must move with the airtime or the retry ratio
+        // denominator inflates on the real channel - retries were moved
+        // here while frames stayed on the bleed dwell, which is what made
+        // retry ratios exceed 1.0 on busy channels.
+        if (g_cap.data[rxch] > 0)
+          g_cap.data[rxch]--;
+        g_cap.data[apch]++;
         effch = apch;
       }
     }
