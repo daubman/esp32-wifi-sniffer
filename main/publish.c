@@ -132,7 +132,7 @@ static int pub(const char *suffix, const char *payload, int len) {
 
 // stats json: per-channel counts incl retries/rssi misc, plus liveness counters
 int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails) {
-  int cap = 6144;
+  int cap = 7680;
   char *j = malloc(cap);
   if (!j)
     return -1;
@@ -159,9 +159,9 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
       talker_entry_t *t = &g_cap.talkers[i];
       if (!t->used)
         continue;
-      n += snprintf(j + n, cap - n, "%s{\"m\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"f\":%lu,\"air\":%lu,\"rssi\":%d,\"ch\":%d}",
+      n += snprintf(j + n, cap - n, "%s{\"m\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"f\":%lu,\"r\":%lu,\"air\":%lu,\"rssi\":%d,\"ch\":%d}",
                     first ? "" : ",", t->mac[0], t->mac[1], t->mac[2], t->mac[3], t->mac[4], t->mac[5],
-                    (unsigned long) t->frames, (unsigned long) t->airtime_us, t->rssi_max, t->channel);
+                    (unsigned long) t->frames, (unsigned long) t->retries, (unsigned long) t->airtime_us, t->rssi_max, t->channel);
       first = false;
       if (n >= cap - 128)
         break;
@@ -182,6 +182,28 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
       first = false;
     }
     n += snprintf(j + n, cap - n, "]");
+  }
+  {
+    bool any = false;
+    for (int i = 0; i < MAX_DEAUTH; i++)
+      if (g_cap.deauths_attr[i].used)
+        any = true;
+    if (any) {
+      n += snprintf(j + n, cap - n, ",\"dea\":[");
+      bool first = true;
+      for (int i = 0; i < MAX_DEAUTH; i++) {
+        deauth_entry_t *t = &g_cap.deauths_attr[i];
+        if (!t->used)
+          continue;
+        n += snprintf(j + n, cap - n, "%s{\"t\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"s\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"n\":%lu}",
+                      first ? "" : ",",
+                      t->target[0], t->target[1], t->target[2], t->target[3], t->target[4], t->target[5],
+                      t->source[0], t->source[1], t->source[2], t->source[3], t->source[4], t->source[5],
+                      (unsigned long) t->count);
+        first = false;
+      }
+      n += snprintf(j + n, cap - n, "]");
+    }
   }
   n += snprintf(j + n, cap - n, "}");
   int rc = pub("stats", j, n);

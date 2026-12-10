@@ -41,11 +41,23 @@ typedef struct {
 typedef struct {
   uint8_t mac[6];
   uint32_t frames;
+  uint32_t retries;    // its data frames seen with retry bit - per-device retry evidence for ALL talkers
   uint32_t airtime_us;
   int8_t rssi_max;
   uint8_t channel;
   bool used;
 } talker_entry_t;
+
+// deauth/disassoc attribution: who is being kicked and who is kicking. keyed
+// by target because the victim is the diagnostic; the latest source mac is
+// kept alongside since authorship flips are themselves a signal.
+#define MAX_DEAUTH 8
+typedef struct {
+  uint8_t target[6];
+  uint8_t source[6];
+  uint32_t count;
+  bool used;
+} deauth_entry_t;
 
 // tracked-macos: devices of interest always get per-epoch stats regardless of
 // airtime rank. the mac list is config (persists across epochs, set from the
@@ -83,6 +95,7 @@ typedef struct {
   uint32_t drops;         // table-full drops
   talker_entry_t talkers[MAX_TALKERS];
   tracked_entry_t tracked[MAX_TRACKED];
+  deauth_entry_t deauths_attr[MAX_DEAUTH];
   beacon_entry_t beacons[MAX_BEACONS];
   probe_entry_t probes[MAX_PROBES];
 } capture_t;

@@ -31,6 +31,13 @@ Per-board inventory as measured (update when a new board is opened):
 | sniffer-1a3a20 | 16MB, boya flash | 68:b6:b3 | boots 16MB images fine - not an 8MB unit; wedged silent after 17h dark on pre-fix firmware, alive on reset |
 | sniffer-20bb9c | unverified | 68:b6:b3 | flash size still unverified - catch the boot banner at next console attach |
 
+Position rotation 2026-12-10 (evening): 0f3920=kasa-strip, 338db0=fan,
+33d128=outside-back, 33d4c4=c-120-basement, 20bb9c=gym (unhealthy - dark
+hours, boots=12 with max uptime 36s = early deaths at that outlet or deep
+marginality), 1a3a20=upstairs-bedroom-exterior-wall-center (first upstairs
+measurement point; hears Main ch6 -34 louder than Upstairs ch11 -44 through
+the exterior wall, Verizon neighbor ch1 audible at -61 up there).
+
 ## The crash taxonomy - symptom to cause
 
 | symptom in evidence | cause | discriminator |
