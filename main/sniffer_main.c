@@ -287,6 +287,7 @@ void app_main(void) {
     // five boots without a publish means crash-looping before uplink. rebooting
     // now (rather than after another doomed sniff window) minimizes time to
     // rollback - unvalidated firmware reverts to the last working slot.
+    blackbox_flush();
     esp_restart();
   }
   esp_err_t r = nvs_flash_init();
@@ -524,6 +525,7 @@ void app_main(void) {
         bool updated = ota_check_and_update();
         tracked_fetch_update();
         if (updated) {
+          blackbox_flush();
           publish_mqtt_stop();
           esp_wifi_disconnect();
           vTaskDelay(pdMS_TO_TICKS(700));  // let the deauth reach the ap before the radio dies
@@ -548,6 +550,7 @@ void app_main(void) {
       g_uplink_fails++;
       if (g_uplink_fails >= 4) {
         ESP_LOGE(TAG, "%lu consecutive uplink failures, rebooting for rollback", (unsigned long) g_uplink_fails);
+        blackbox_flush();
         vTaskDelay(pdMS_TO_TICKS(200));
         esp_restart();
       }
@@ -601,9 +604,11 @@ void app_main(void) {
     vTaskDelay(pdMS_TO_TICKS(600));  // deauth needs airtime or the ap keeps stale state
     esp_wifi_stop();
     httpd_stop_if_running();
-    // flight recorder heartbeat: the watermark advancing is what separates
-    // "powered but failing" from "dead" in the postmortem. once per loop is
-    // roughly once a minute in the worst case - plenty granular.
+    // flight recorder: flush the cycle's events now that the radio is stopped
+    // (nvs writes with the radio live were the crash-loop), then the heartbeat
+    // watermark. the watermark advancing is what separates "powered but
+    // failing" from "dead" in the postmortem.
+    blackbox_flush();
     {
       static uint32_t last_hb_up = 0;
       uint32_t up_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;

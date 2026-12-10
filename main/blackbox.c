@@ -178,13 +178,18 @@ void blackbox_event(uint8_t type, uint8_t reason, int8_t rssi, uint8_t channel) 
     g.noip++;
     g.connfails++;
   }
-  // flush immediately for failure evidence - a dying board may not live to
-  // the next heartbeat. success events can wait for coalescing.
-  bool urgent = (type == BB_EV_AUTHFAIL || type == BB_EV_DEAUTH || type == BB_EV_NOIP || type == BB_EV_PUBFAIL);
-  if (urgent || now_ms() - g_last_write_ms > 10000)
+  // never flush from here: event hooks run inside the wifi event handler and
+  // other radio-active contexts, and an nvs write there stretches the flash
+  // cache-off window into the radio path - the boot loop this produced on the
+  // desk was 12 panics in 15 boots. the record is slightly delayed instead:
+  // the main loop flushes once per cycle with the radio stopped, which bounds
+  // event loss to the final partial cycle of a hard death.
+  g_dirty = true;
+}
+
+void blackbox_flush(void) {
+  if (g_dirty)
     bb_flush();
-  else
-    g_dirty = true;
 }
 
 void blackbox_heartbeat(uint32_t uptime_s) {
