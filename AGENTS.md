@@ -149,6 +149,18 @@ inspiron or another host that can route to 192.168.7.11.
    weaken either gate - they are why a bad push is an inconvenience instead of
    a fleet-wide retrieval exercise.
 
+## Build-host trap: generated sdkconfig silently overrides flash size
+
+sdkconfig.defaults only seeds a FRESH sdkconfig. Once generated, sdkconfig
+is authoritative and never re-reads the defaults - a build host cloned in
+the 16MB era keeps producing 16MB-header images forever, even after the
+repo moves to universal 8MB. The image header byte 3 high nibble carries
+the size (3=8MB, 4=16MB): check it with `python3 -c "print(hex(open('build/wifi_sniffer.bin','rb').read()[3]))"`
+before every OTA publish - must be 0x3x for the universal fleet image.
+A 16MB-header image assert-loops every 8MB board it touches. OTA does not
+update the bootloader, but do not rely on that saving you: treat anything
+but 0x3x as unpublishable.
+
 ## Flashing procedure that works every time
 
 `tools/sniffer_flash.py --bin-dir <dir>`: parks the chip in download mode via
