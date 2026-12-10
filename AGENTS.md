@@ -1,0 +1,99 @@
+# ESP32 Wi-Fi Sniffer - Agent & Operator Guide
+
+Hard-won operational lessons for this fleet. Read before debugging any board
+behavior, flashing, or changing the firmware. Every entry cost real hours.
+
+## Fleet hardware reality
+
+The fleet is NOT uniform. Board revisions differ in ways that matter:
+
+| trait | varies across fleet | consequence |
+|---|---|---|
+| flash size | 8MB and 16MB both exist | images built for 16MB assert at boot on 8MB boards: `spi_flash: Detected size(8192k) smaller than the size in the binary image header` then a boot loop with zero successful boots. The fleet image is universal 8MB - the 16MB boards boot it fine and waste the rest. Never build 16MB. |
+| flash brand | `boya` (budget clone) seen on at least one board | unproven as a failure source, but note it in boot logs when a board misbehaves |
+| USB bridge quality | some bridges corrupt esptool stub uploads (`Failed to write to target RAM (result was 0107: Checksum error)`) | never flash through the bridge port - park via bridge, flash via native port. `tools/sniffer_flash.py` does this correctly. |
+| MAC OUI | at least three batches: `68:b6:b3`, `94:a9:90`, `30:ed:a0` | useful for telling board revisions apart at a glance |
+
+USB port roles on dual-port boards: the **native** port (short name like
+`usbmodem101`) is the flash/download path; the **bridge** port (long hex name)
+carries the console and the DTR/RTS reset lines. esptool's `hard resetting via
+RTS pin` does NOT propagate through the native port - a freshly flashed board
+often sits in download mode until power-cycled or reset through the bridge.
+
+## The crash taxonomy - symptom to cause
+
+| symptom in evidence | cause | discriminator |
+|---|---|---|
+| boot dies in the publish window, rr=PANIC, no coherent backtrace, uptime at publish NEVER exceeds one cycle (~30s) | stack overflow in main task | lifetime panics counter climbing in the blackbox while brownouts stay zero. The overflow destroys the stack the backtrace prints from - absence of backtrace is itself the signature. |
+| authfail/assocfail storms on a board that was just crashing | crash aftermath, NOT power or RF | abrupt death mid-publish sends no deauth, so the AP keeps poisoned association state and mishandles the next connect. The failure persists until the AP ages the state out. NEVER diagnose power or RF on a board that is crashing - fix the crash first, then re-measure. |
+| clean console output devolving into binary garbage mid-line within a single open serial session | power rail collapse in progress | host-side baud cannot change mid-session; garbage means the chip's own clock is unstable. Compare: garbage from byte zero of a `cat` capture is a methodology artifact, not evidence (see below). |
+| `bcn_timeout` then disconnect reason=204 seconds after a perfect auth/assoc | radio power starvation OR ap-side eviction, environmental | auth+assoc completing in 100-200ms proves the link budget is fine at connect time; degradation after is sustained-load territory. |
+| board boots, enumerates, but zero console output even after 60s | parked in download mode, never booted the app | esptool sync answers instantly in download mode - use it to discriminate. cure: power cycle. |
+
+## Detection playbook - cheapest truth first
+
+1. **Metrics before console**: `sniffer_last_publish_age_seconds` for aliveness,
+   `sniffer_uptime_seconds` at publish for boot survival. THE key health
+   signal: uptime at publish exceeding one duty cycle (>60-90s). A fleet where
+   every publish reports uptime <30s is crash-looping even when publishes
+   look regular.
+2. **Blackbox before theories**: any retrieved board prints its flight
+   recorder at boot before anything else runs - boot history with reset
+   reasons, wifi failure events (authfail/deauth/noip with 802.11 reason
+   codes, rssi, channel), lifetime counters, heartbeat watermark. Read it
+   before forming a theory. Interpretation keys:
+   - watermark advancing while publishes do not = powered and running but failing to connect (wifi/environment)
+   - watermark frozen young = dead outright (power) or crash-looping (check panics vs brownouts)
+   - severe rail collapses register as `poweron` NOT `brownout` - the detector only catches droops inside its own envelope, so brownouts=0 with young poweron deaths is still power evidence
+   - events of the final partial cycle are lost in a hard death (writes are deferred out of radio-active contexts by design); the boot record always survives because it is written at the NEXT boot
+3. **Console capture done right**: use `tools/sniffer_console.py`, never raw
+   `cat /dev/cu.*` - cat does not configure baud, so capture contents depend on
+   whatever the previous session left behind and produce garbage-from-byte-zero
+   artifacts that look like hardware failure and are not.
+4. **Experiment discipline**: moving a board between power sources conflates
+   the power variable with the cold-boot variable. A board that "works on wall
+   power but not laptop power" may simply have been power-cycled clean. Design
+   the comparison so only one variable changes, or treat the result as
+   suggestive rather than convicting.
+
+## Firmware rules - violations caused fleet outages
+
+1. **No large stack allocations in the uplink chain.** main task stack is now
+   8192 (sdkconfig.defaults), but the rule stands: anything over ~256 bytes
+   goes in static or malloc. `tracked_fetch_update` once carried ~1.5kB in one
+   frame (1kB read buffer + mac table + fingerprint buffers) inside a chain
+   that included the http client's own depth, on the idf-default 3584-byte
+   stack - margin was tens of bytes, crash was a timing coin flip, and it
+   looped the fleet while every red herring (power, flash brands, hardware
+   batches) was investigated first. FreeRTOS only detects the overflow at the
+   next context-switch canary check, so the crash surfaces AFTER the guilty
+   frame returns - the print location lies about the damage location.
+2. **No NVS/flash writes in radio-active contexts.** Blackbox events record
+   to RAM in the wifi event handler and flush once per cycle after
+   `esp_wifi_stop`, plus before every intentional restart. Writing flash with
+   the radio live stretches the cache-off window into the radio path.
+3. **Uptime-at-publish is the fleet health metric.** Add it to any dashboard
+   or alert. publishes with uptime<30s repeating = crash loop, no matter how
+   regular the publishes look.
+4. **OTA rollback is load-bearing.** Unvalidated firmware reverts after
+   repeated publish failure; validation requires two good publishes. Do not
+   weaken either gate - they are why a bad push is an inconvenience instead of
+   a fleet-wide retrieval exercise.
+
+## Flashing procedure that works every time
+
+`tools/sniffer_flash.py --bin-dir <dir>`: parks the chip in download mode via
+the bridge control lines, flashes all four images through the native port,
+resets through the bridge, captures the first 40s of console. If the boot log
+does not appear within 20s of flash completion, power-cycle the board - do not
+re-flash blindly. If esptool cannot sync at all: hold BOOT while plugging in,
+release after two seconds, flash inside the download-mode window.
+
+## Omada controller trap (cross-project, cost real time here)
+
+Omada PATCH endpoints return `ec=0 Success` for bodies with WRONG field names
+- the unknown fields are silently ignored and nothing changes. The client
+lock field is `clientLockToApSetting`, and the rejection event string
+"blocked by MAC block/MAC Filter/Lock To AP" covers three different mechanisms
+generically. Always read state back after a write; never trust the success
+response. Canonical detail lives in the netmgr repo AGENTS.md.
