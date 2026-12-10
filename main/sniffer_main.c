@@ -20,6 +20,7 @@
 #include "esp_http_client.h"
 #include "cJSON.h"
 #include <time.h>
+#include "blackbox.h"
 #include "capture.h"
 #include "cmd.h"
 #include "httpserver.h"
@@ -72,6 +73,17 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *) data;
     ESP_LOGW(TAG, "sta disconnected, reason=%d", d->reason);
+    {
+      bool had_ip = (xEventGroupGetBits(g_events) & GOT_IP_BIT) != 0;
+      wifi_ap_record_t ap;
+      int8_t rssi = 0;
+      uint8_t ch = 0;
+      if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        rssi = (int8_t) ap.rssi;
+        ch = (uint8_t) ap.primary;
+      }
+      blackbox_event(had_ip ? BB_EV_DEAUTH : BB_EV_AUTHFAIL, d->reason, rssi, ch);
+    }
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
     ESP_LOGI(TAG, "sta start");
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
@@ -282,6 +294,9 @@ void app_main(void) {
     nvs_flash_erase();
     nvs_flash_init();
   }
+  // flight recorder first - a board pulled from the field prints its whole
+  // story before anything else can go wrong.
+  blackbox_boot((int) g_reset_reason);
   esp_netif_init();
   esp_event_loop_create_default();
   esp_netif_create_default_wifi_sta();
@@ -422,6 +437,13 @@ void app_main(void) {
     }
 
     if (got_ip) {
+      {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+          blackbox_event(BB_EV_CONNOK, 0, (int8_t) ap.rssi, (uint8_t) ap.primary);
+        else
+          blackbox_event(BB_EV_CONNOK, 0, 0, 0);
+      }
       httpd_start_if_needed();
       httpd_set_status(g_epoch_seq, g_conn_fails, g_uplink_fails);
       if (g_conn_fails)
@@ -479,6 +501,7 @@ void app_main(void) {
           g_cap_flush_pending = false;
         }
         ESP_LOGI(TAG, "published epoch");
+        blackbox_event(BB_EV_PUBOK, 0, 0, 0);
         published_ok = true;
         g_uplink_fails = 0;
         g_boots_no_publish = 0;
@@ -509,11 +532,13 @@ void app_main(void) {
 #endif
       } else {
         ESP_LOGW(TAG, "mqtt never ready, skipping publish");
+        blackbox_event(BB_EV_PUBFAIL, 0, 0, 0);
       }
       // mqtt intentionally NOT stopped here - stay mode needs it live.
       // publish_mqtt_stop() runs after the stay loop, before the disconnect.
     } else {
       g_conn_fails++;
+      blackbox_event(BB_EV_NOIP, 0, 0, 0);
       ESP_LOGW(TAG, "no ip in %dms, skipping publish (connfails=%lu)", UPLINK_MAX_MS, (unsigned long) g_conn_fails);
     }
     // self-healing: a firmware that cannot reach the network cannot be ota-rescued.
@@ -576,6 +601,17 @@ void app_main(void) {
     vTaskDelay(pdMS_TO_TICKS(600));  // deauth needs airtime or the ap keeps stale state
     esp_wifi_stop();
     httpd_stop_if_running();
+    // flight recorder heartbeat: the watermark advancing is what separates
+    // "powered but failing" from "dead" in the postmortem. once per loop is
+    // roughly once a minute in the worst case - plenty granular.
+    {
+      static uint32_t last_hb_up = 0;
+      uint32_t up_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
+      if (up_s - last_hb_up >= 300 || (last_hb_up == 0 && up_s >= 60)) {
+        last_hb_up = up_s;
+        blackbox_heartbeat(up_s);
+      }
+    }
     // note: esp_wifi_restore() here breaks the next connect outright - the driver
     // loses more state than the config re-set restores. marauder can afford it
     // because it never connects; we cannot.
