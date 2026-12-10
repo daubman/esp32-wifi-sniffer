@@ -28,8 +28,8 @@ Per-board inventory as measured (update when a new board is opened):
 | sniffer-338db0 | 16MB | 30:ed:a0 | validation hero board |
 | sniffer-33d128 | 8MB, boya flash | 68:b6:b3 | first known 8MB unit - never booted a 16MB image |
 | sniffer-33d4c4 | 8MB | 68:b6:b3 | second 8MB unit - same boot-loop-until-universal-build history |
-| sniffer-1a3a20 | unverified | ? | check spi_flash line at next console attach |
-| sniffer-20bb9c | unverified | ? | check spi_flash line at next console attach |
+| sniffer-1a3a20 | 16MB, boya flash | 68:b6:b3 | boots 16MB images fine - not an 8MB unit; wedged silent after 17h dark on pre-fix firmware, alive on reset |
+| sniffer-20bb9c | unverified | 68:b6:b3 | flash size still unverified - catch the boot banner at next console attach |
 
 ## The crash taxonomy - symptom to cause
 
