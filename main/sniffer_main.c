@@ -176,7 +176,7 @@ static void tracked_fetch_update(void) {
     return;
   }
   esp_http_client_fetch_headers(h);
-  char buf[1024];
+  static char buf[1024];   // 1kB frames do not belong on a small task stack
   int rlen = esp_http_client_read(h, buf, sizeof(buf) - 1);
   esp_http_client_close(h);
   esp_http_client_cleanup(h);
@@ -186,7 +186,7 @@ static void tracked_fetch_update(void) {
   cJSON *root = cJSON_Parse(buf);
   if (!root)
     return;
-  uint8_t macs[MAX_TRACKED][6];
+  static uint8_t macs[MAX_TRACKED][6];
   int n = 0;
   const char *keys[2] = {"global", publish_device_name()};
   // "devices" object holds per-device keys; global is a top-level array
