@@ -42,6 +42,10 @@ def render():
             out.append('sniffer_channel_deauths{%s} %d' % (cl_, ch.get("de", 0)))
             out.append('sniffer_channel_ht_frames{%s} %d' % (cl_, ch.get("ht", 0)))
             out.append('sniffer_channel_rssi_max{%s} %d' % (cl_, ch.get("rm", 0)))
+            if ch.get("nf"):
+                out.append('sniffer_channel_noise_floor_dbm{%s} %d' % (cl_, ch.get("nf", 0)))
+            if ch.get("nfx"):
+                out.append('sniffer_channel_noise_floor_max_dbm{%s} %d' % (cl_, ch.get("nfx", 0)))
         for t in s.get("tracked", []):
             tl = '%s,mac="%s"' % (lbl, esc(t.get("m", "")))
             out.append('sniffer_tracked_frames{%s} %d' % (tl, t.get("f", 0)))
