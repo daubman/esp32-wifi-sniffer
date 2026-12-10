@@ -187,6 +187,10 @@ void blackbox_event(uint8_t type, uint8_t reason, int8_t rssi, uint8_t channel) 
   g_dirty = true;
 }
 
+uint32_t blackbox_boot_seq(void) {
+  return g.seq;
+}
+
 void blackbox_flush(void) {
   if (g_dirty)
     bb_flush();

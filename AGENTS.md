@@ -30,6 +30,29 @@ often sits in download mode until power-cycled or reset through the bridge.
 | `bcn_timeout` then disconnect reason=204 seconds after a perfect auth/assoc | radio power starvation OR ap-side eviction, environmental | auth+assoc completing in 100-200ms proves the link budget is fine at connect time; degradation after is sustained-load territory. |
 | board boots, enumerates, but zero console output even after 60s | parked in download mode, never booted the app | esptool sync answers instantly in download mode - use it to discriminate. cure: power cycle. |
 
+## esp32-s3 platform traps - verified by measurement, contradicts intuition
+
+1. **The systimer freewheels across software resets.** esp_timer and the
+   FreeRTOS tick count derive from the systimer peripheral, which lives in
+   the rtc power domain and is NOT zeroed by panic resets, esp_restart, or
+   en-pin resets - only by deep power loss (and even brief unplugging may not
+   qualify through capacitor holdup). Consequence: any "uptime" computed from
+   xTaskGetTickCount or esp_timer_get_time alone measures time since deep
+   power loss, NOT time since boot. A board can panic-loop fifty times and
+   still report a clean monotonic 9-hour uptime. Boot-relative uptime must be
+   computed against a baseline captured in bss at boot (zeroed by every
+   reset) - see boot_up_s() in sniffer_main.c.
+2. **RTC_DATA_ATTR memory does not survive software resets on these chips
+   either** (empirically: g_boot_count read as 1 after every reset despite
+   dozens of consecutive reboots). Do not use rtc memory for cross-boot
+   instrumentation on esp32-s3 - use the blackbox nvs store, which is the
+   only telemetry on the board that survives everything short of a flash
+   erase.
+3. **boots=1 and huge uptime together are not evidence of stability** - they
+   are the default signature of this platform even on a crash-looping board.
+   The honest stability signal is the blackbox boot sequence and lifetime
+   panic counter, or uptime computed the bss-baseline way.
+
 ## Detection playbook - cheapest truth first
 
 1. **Metrics before console**: `sniffer_last_publish_age_seconds` for aliveness,
