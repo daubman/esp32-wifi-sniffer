@@ -167,7 +167,7 @@ Three levels, depending on what you already run:
 1. **`tools/sniffwatch.py`** - zero-infrastructure terminal dashboard: live
    per-channel utilization, retries, talkers, probe activity straight from
    MQTT. Start here.
-2. **`tools/sniffer_exporter.py`** - MQTT-to-Prometheus bridge. Exposes
+2. **exporter** (moved to the monitoring repo, `sniffer-exporter/`) - MQTT-to-Prometheus bridge. Exposes
    per-channel airtime/utilization/retry/deauth metrics and per-talker
    airtime on `:9109/metrics` for Prometheus or VictoriaMetrics to scrape.
 3. **`grafana/wifi-sniffer-dashboard.json`** - a dashboard for the exported
