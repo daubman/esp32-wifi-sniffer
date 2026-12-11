@@ -26,6 +26,7 @@ def render():
         out.append('sniffer_capture_callbacks{%s} %s' % (lbl, s.get("cb", 0)))
         out.append('sniffer_drops{%s} %s' % (lbl, s.get("drops", 0)))
         out.append('sniffer_sniff_window_ms{%s} %s' % (lbl, s.get("sniffms", 0)))
+        out.append('sniffer_connfails{%s} %s' % (lbl, s.get("connfails", 0)))
         for ch in s.get("ch", []):
             c = ch.get("c", 0)
             dwe = ch.get("dwe", 0)
@@ -46,6 +47,27 @@ def render():
                 out.append('sniffer_channel_noise_floor_dbm{%s} %d' % (cl_, ch.get("nf", 0)))
             if ch.get("nfx"):
                 out.append('sniffer_channel_noise_floor_max_dbm{%s} %d' % (cl_, ch.get("nfx", 0)))
+        jb = s.get("jb", "")
+        if jb:
+            out.append('sniffer_joined_ap_rssi{%s,bssid="%s"} %d' % (lbl, esc(jb), s.get("jr", 0)))
+            # join-quality: how many same-ssid bssids did this board hear
+            # STRONGER than the one it joined - and by how much. healthy is
+            # zero: the uplink logic targets the strongest survey hit. a
+            # sustained positive value means the strongest ap cannot be
+            # joined - the wedge signature at device level.
+            aps = (topics.get("beacons") or {}).get("aps", [])
+            joined_ssid = None
+            joined_survey_rssi = None
+            for b in aps:
+                if b.get("b", "").lower() == jb.lower():
+                    joined_ssid = b.get("s", "")
+                    joined_survey_rssi = b.get("rssi")
+                    break
+            if joined_ssid is not None:
+                ref = joined_survey_rssi if joined_survey_rssi is not None else s.get("jr", 0)
+                stronger = [b.get("rssi", -99) for b in aps if b.get("s") == joined_ssid and b.get("b", "").lower() != jb.lower() and b.get("rssi", -99) > ref]
+                out.append('sniffer_join_stronger_options{%s} %d' % (lbl, len(stronger)))
+                out.append('sniffer_join_rssi_deficit_db{%s} %d' % (lbl, max(stronger) - ref if stronger else 0))
         for t in s.get("tracked", []):
             tl = '%s,mac="%s"' % (lbl, esc(t.get("m", "")))
             out.append('sniffer_tracked_frames{%s} %d' % (tl, t.get("f", 0)))
