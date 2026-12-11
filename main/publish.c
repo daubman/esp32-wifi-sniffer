@@ -124,6 +124,14 @@ static void json_escape(char *out, size_t outsz, const char *in) {
   out[o] = 0;
 }
 
+static char g_bssid[18] = "";
+static int g_bssid_rssi = 0;
+void publish_set_bssid(const uint8_t bssid[6], int8_t rssi) {
+  snprintf(g_bssid, sizeof(g_bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
+           bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+  g_bssid_rssi = rssi;
+}
+
 static int pub(const char *suffix, const char *payload, int len) {
   char topic[96];
   snprintf(topic, sizeof(topic), "sniffer/%s/%s", publish_device_name(), suffix);
@@ -136,9 +144,9 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
   char *j = malloc(cap);
   if (!j)
     return -1;
-  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"ip\":\"%s\",\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"ch\":[",
+  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"ip\":\"%s\",\"jb\":\"%s\",\"jr\":%d,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"ch\":[",
                    (unsigned long) uptime_s, rr, (unsigned long) boots, (unsigned long) sniff_ms,
-                   (unsigned long) ts, FW_VERSION, (unsigned long) seq, (unsigned long) connfails, g_ip, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
+                   (unsigned long) ts, FW_VERSION, (unsigned long) seq, (unsigned long) connfails, g_ip, g_bssid, g_bssid_rssi, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
   for (int c = 1; c <= MAX_CHANNEL; c++) {
     int avg = g_cap.rssi_n[c] ? (int) (g_cap.rssi_sum[c] / g_cap.rssi_n[c]) : 0;
     int navg = g_cap.noise_n[c] ? (int) (g_cap.noise_sum[c] / (int32_t) g_cap.noise_n[c]) : 0;

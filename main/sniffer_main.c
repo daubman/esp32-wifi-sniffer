@@ -31,6 +31,7 @@ void publish_mqtt_init(void);
 void publish_mqtt_stop(void);
 bool publish_mqtt_ready(void);
 int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails);
+void publish_set_bssid(const uint8_t bssid[6], int8_t rssi);
 const char *publish_device_name(void);
 int publish_beacons(void);
 int publish_probes(void);
@@ -77,9 +78,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     if (gi)
       publish_set_ip(gi->ip_info.ip.addr);
     wifi_ap_record_t ap;
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+      publish_set_bssid(ap.bssid, (int8_t) ap.rssi);
       ESP_LOGI(TAG, "got ip via %02x:%02x:%02x:%02x:%02x:%02x ch%d rssi%d",
                ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5], ap.primary, ap.rssi);
+    }
     xEventGroupSetBits(g_events, GOT_IP_BIT);
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *) data;
