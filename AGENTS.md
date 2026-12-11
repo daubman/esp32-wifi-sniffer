@@ -99,6 +99,47 @@ macvlan reachability constraint, result-shape quirks) - read its docstring
 before writing anything new against the controller. It must run on the
 inspiron or another host that can route to 192.168.7.11.
 
+## Wedge signature - a radio that cannot accept new clients
+
+Verified on EAP787-Main 2.4GHz 2026-12-10, after it silently degraded the
+house for weeks: an AP radio's new-association path can die while beacons,
+existing associations, controller status, and data throughput all stay green.
+Signature, in detection order:
+
+1. **Zero successful joins on the ap/band for hours-days while sibling APs
+   join clients constantly.** This is the ONLY reliable signal, and netmgr
+   now alerts on it (netmgr_omada_ap_join_last_seen + WifiApJoinPathDead).
+   Nothing in the controller UI, AP status pages, or SNMP-style health
+   exposes it.
+2. Zero rejection events too - attempts die before the controller-visible
+   stage, so the absence is total silence, not failures.
+3. Established associations persist with normal uptimes and traffic - the
+   data path is unaffected. This is what makes the wedge invisible to
+   client-count and RSSI checks.
+4. Beacons broadcast normally with correct security IEs - RF survey sees
+   nothing wrong.
+5. Affected clients probe the AP's channel fine (verified in fleet probe
+   captures) but never complete association. They then crowd onto the
+   remaining APs - the house's inverted load distribution was a SYMPTOM,
+   not a steering problem.
+
+Fix: reboot the AP. Joins resume within minutes. If it recurs, suspect AP
+firmware and update before rebooting.
+
+## Frame-type invisibility trap
+
+Per-device tracked stats count DATA frames only. A device that is scanning,
+probing, or looping in association retries emits ONLY management frames and
+looks exactly like a powered-off device in tracked metrics. Two false
+diagnoses in one evening (2026-12-10) came from this: a lock-rejected camera
+hammering its cached APs every few minutes read as "radio parked, needs
+power cycle" - it was never silent at all. Correction procedure before ever
+concluding a device is quiet: check the probe tables (per-mac probe entries
+publish in the mqtt probes payload even when not metricized) and Omada
+event history. Firmware now counts mgmt subtypes per tracked mac
+(probe_wild/probe_dir/auth/assoc/deauth_tx/deauth_rx/other) so this class
+of mistake is structurally impossible going forward.
+
 ## Detection playbook - cheapest truth first
 
 1. **Metrics before console**: `sniffer_last_publish_age_seconds` for aliveness,
