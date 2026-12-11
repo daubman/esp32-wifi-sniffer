@@ -26,7 +26,7 @@ def render():
         out.append('sniffer_capture_callbacks{%s} %s' % (lbl, s.get("cb", 0)))
         out.append('sniffer_drops{%s} %s' % (lbl, s.get("drops", 0)))
         out.append('sniffer_sniff_window_ms{%s} %s' % (lbl, s.get("sniffms", 0)))
-        out.append('sniffer_connfails{%s} %s' % (lbl, s.get("connfails", 0)))
+        out.append('sniffer_connect_failures{%s} %s' % (lbl, s.get("connfails", 0)))
         for ch in s.get("ch", []):
             c = ch.get("c", 0)
             dwe = ch.get("dwe", 0)
