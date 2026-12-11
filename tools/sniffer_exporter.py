@@ -53,6 +53,8 @@ def render():
             out.append('sniffer_tracked_retries{%s} %d' % (tl, t.get("r", 0)))
             out.append('sniffer_tracked_airtime_us{%s} %d' % (tl, t.get("air", 0)))
             out.append('sniffer_tracked_rssi_max{%s} %d' % (tl, t.get("rssi", 0)))
+            for kind, key in (("probe_wild","pw"),("probe_dir","pd"),("auth","au"),("assoc","as"),("deauth_tx","dt"),("deauth_rx","dr"),("other","mo")):
+                out.append('sniffer_tracked_mgmt_frames{%s,kind="%s"} %d' % (tl, kind, t.get(key, 0)))
         for t in s.get("talk", []):
             tl = '%s,mac="%s",channel="%d"' % (lbl, esc(t.get("m", "")), t.get("ch", 0))
             out.append('sniffer_talker_airtime_us{%s} %d' % (tl, t.get("air", 0)))
