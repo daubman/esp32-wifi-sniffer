@@ -69,6 +69,16 @@ typedef struct {
   uint32_t to_frames;   // addressed to it (addr1)
   uint32_t retries;
   uint32_t airtime_us;
+  // mgmt-frame counters - data-only accounting blinds the fleet to scanning
+  // and association behavior: a rejected client loops entirely in mgmt space
+  // while looking silent in data stats (misdiagnosed as powered-off twice).
+  uint32_t probe_wild;   // probe-reqs with empty ssid - genuine scanning
+  uint32_t probe_dir;    // probe-reqs naming an ssid - cache replay/directed scan
+  uint32_t auth;         // authentication frames transmitted
+  uint32_t assoc;        // assoc/reassoc requests transmitted
+  uint32_t deauth_tx;    // deauth/disassoc transmitted by it
+  uint32_t deauth_rx;    // deauth/disassoc addressed to it (victim side)
+  uint32_t mgmt_other;   // other mgmt subtypes transmitted (excl beacon/probe-resp)
   int8_t rssi_max;
   bool used;
 } tracked_entry_t;

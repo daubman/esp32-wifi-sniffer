@@ -61,6 +61,31 @@ void capture_reset_epoch(void) {
   }
 }
 
+static inline void track_mgmt(const uint8_t *tx, const uint8_t *rx1, uint8_t subtype, bool probe_directed) {
+  for (int i = 0; i < g_tracked_n; i++) {
+    tracked_entry_t *t = &g_cap.tracked[i];
+    if (!t->used)
+      continue;
+    if (memcmp(t->mac, tx, 6) == 0) {
+      if (subtype == 4) {
+        if (probe_directed)
+          t->probe_dir++;
+        else
+          t->probe_wild++;
+      } else if (subtype == 11)
+        t->auth++;
+      else if (subtype == 0 || subtype == 2)
+        t->assoc++;
+      else if (subtype == 12 || subtype == 10)
+        t->deauth_tx++;
+      else if (subtype != 8 && subtype != 5)  // beacons/probe-resps are ap-side, never client evidence
+        t->mgmt_other++;
+    }
+    if ((subtype == 12 || subtype == 10) && memcmp(t->mac, rx1, 6) == 0)
+      t->deauth_rx++;
+  }
+}
+
 static inline void track_frame(const uint8_t *tx, const uint8_t *rx1, int8_t rssi, uint32_t airtime, bool retry) {
   for (int i = 0; i < g_tracked_n; i++) {
     tracked_entry_t *t = &g_cap.tracked[i];
@@ -481,6 +506,27 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     return;
   uint16_t fc = frame[0] | (frame[1] << 8);
   uint8_t subtype = (fc >> 4) & 0xF;
+  if (g_tracked_n > 0) {
+    bool directed = false;
+    if (subtype == 4) {
+      // probe-req directedness: ssid ie present and non-empty = directed.
+      // absent/empty means wildcard - the scan-vs-cache-replay discriminator.
+      const uint8_t *ies = frame + 24;
+      int ies_len = pkt->rx_ctrl.sig_len - 24;
+      int p = 0;
+      while (p + 2 <= ies_len) {
+        uint8_t id = ies[p], l = ies[p + 1];
+        if (p + 2 + l > ies_len)
+          break;
+        if (id == 0) {
+          directed = l > 0;
+          break;
+        }
+        p += 2 + l;
+      }
+    }
+    track_mgmt(frame + 10, frame + 4, subtype, directed);
+  }
   if (subtype == 8 || subtype == 5)
     handle_beacon(pkt, rxch, rssi);
   else if (subtype == 4)

@@ -175,10 +175,12 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
       tracked_entry_t *t = &g_cap.tracked[i];
       if (!t->used)
         continue;
-      n += snprintf(j + n, cap - n, "%s{\"m\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"f\":%lu,\"to\":%lu,\"r\":%lu,\"air\":%lu,\"rssi\":%d}",
+      n += snprintf(j + n, cap - n, "%s{\"m\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"f\":%lu,\"to\":%lu,\"r\":%lu,\"air\":%lu,\"rssi\":%d,\"pw\":%lu,\"pd\":%lu,\"au\":%lu,\"as\":%lu,\"dt\":%lu,\"dr\":%lu,\"mo\":%lu}",
                     first ? "" : ",", t->mac[0], t->mac[1], t->mac[2], t->mac[3], t->mac[4], t->mac[5],
                     (unsigned long) t->frames, (unsigned long) t->to_frames, (unsigned long) t->retries,
-                    (unsigned long) t->airtime_us, t->rssi_max);
+                    (unsigned long) t->airtime_us, t->rssi_max, (unsigned long) t->probe_wild,
+                    (unsigned long) t->probe_dir, (unsigned long) t->auth, (unsigned long) t->assoc,
+                    (unsigned long) t->deauth_tx, (unsigned long) t->deauth_rx, (unsigned long) t->mgmt_other);
       first = false;
     }
     n += snprintf(j + n, cap - n, "]");
