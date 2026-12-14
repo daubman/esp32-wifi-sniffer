@@ -10,7 +10,7 @@
 #            comes from the stats payload itself
 #   phase 4: cancel - device returns to duty cycling
 #
-# usage: python3 validate_device.py --device sniffer-20bb9c --host 192.168.6.14 --user X --password Y
+# usage: python3 validate_device.py --device sniffer-a1b2c3 --host your.mqtt.host --user X --password Y
 import argparse, json, time, sys, urllib.request
 import paho.mqtt.client as mqtt
 

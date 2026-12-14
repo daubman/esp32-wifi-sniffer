@@ -58,6 +58,35 @@ Two design points worth knowing:
    reverts unvalidated firmware to the previous working slot. A bad push
    self-heals in minutes with zero physical access.
 
+## The blackbox flight recorder
+
+Every board carries a small NVS-backed flight recorder (main/blackbox.c) -
+the only telemetry that survives everything short of a flash erase. At boot,
+before anything else runs, the board prints:
+
+- **boot history** - the last 8 boots with reset reasons (poweron, panic,
+  brownout, watchdog, software)
+- **wifi failure events** - a ring of recent authfail/deauth/noip/connect
+  events with 802.11 reason codes, RSSI and channel
+- **lifetime counters** - publishes, connect failures, no-ip timeouts,
+  brownouts, panics, watchdogs across all boots
+- **heartbeat watermark** - the furthest uptime reached in the final boot,
+  which tells you whether a dark board died young or was running fine but
+  unable to publish
+
+This exists because remote boards fail in ways that are invisible until
+retrieved, and by the time you hold one, every theory sounds plausible. The
+recorder settles most of them in one read: crash-looping vs power-starved
+vs healthy-but-network-refused are three different counters moving. The
+interpretation keys, and what each failure family actually looks like, are
+in AGENTS.md - including the flash-corruption syndrome (scan perfect, auth
+universally dead) that erase_flash cures and that is nearly impossible to
+diagnose correctly without the counters.
+
+Writes are deliberately deferred out of radio-active contexts: events
+accumulate in RAM in the wifi event handler and flush once per cycle after
+the radio stops, plus before every intentional restart.
+
 ## Hardware
 
 **Recommended: any ESP32-S3 dev board.** Developed and tested on a
@@ -167,9 +196,11 @@ Three levels, depending on what you already run:
 1. **`tools/sniffwatch.py`** - zero-infrastructure terminal dashboard: live
    per-channel utilization, retries, talkers, probe activity straight from
    MQTT. Start here.
-2. **exporter** (moved to the monitoring repo, `sniffer-exporter/`) - MQTT-to-Prometheus bridge. Exposes
-   per-channel airtime/utilization/retry/deauth metrics and per-talker
-   airtime on `:9109/metrics` for Prometheus or VictoriaMetrics to scrape.
+2. **`tools/sniffer_exporter.py`** - MQTT-to-Prometheus bridge. Exposes
+   per-channel airtime/utilization/retry/deauth metrics, per-talker airtime,
+   beacon surveys, join-quality metrics and device liveness on
+   `:9109/metrics` for Prometheus or VictoriaMetrics to scrape. Unit tests
+   in `tools/test_sniffer_exporter.py` (`pytest`, no broker needed).
 3. **`grafana/wifi-sniffer-dashboard.json`** - a dashboard for the exported
    metrics: utilization heatmap, retry rates, channel airtime share, talker
    table, beacon RSSI of your own SSIDs, probe activity, publish liveness.

@@ -53,11 +53,28 @@ plug in, release BOOT after two seconds. Download mode is confirmed when
 
 The boot log should show: correct flash size detection, the blackbox flight
 recorder banner, the first sniff window, and (on networks it can reach) a
-connect + publish inside the first cycle. Historical guidance about warm
-power rails and RF calibration was written before the fleet crash-loop was
-root-caused to a main-task stack overflow - most "needs a cold power cycle
-or auth fails forever" behavior was crash aftermath, not calibration. See
-AGENTS.md for the full taxonomy.
+connect + publish inside the first cycle.
+
+Two distinct lookalike failure syndromes live in this area, and both are
+real - they were originally conflated and then overcorrected:
+
+1. crash aftermath: a board dying mid-publish poisons its AP-side
+   association state, so the next connects fail until the AP ages it out.
+   This one cures itself in minutes. Historically, most "auth dies until
+   power cycled" behavior in this fleet was this plus the main-task stack
+   overflow upstream of it.
+2. flash corruption: power loss mid-flash-write corrupts phy calibration
+   or NVS, and the board degrades over days into scan-perfect /
+   auth-universally-unanswered, with `phy_init: saving new calibration
+   data due to checksum failure` at every boot. This one does NOT cure
+   itself, is not hardware death, and the fix is `esptool erase_flash`
+   plus reflash. The blackbox counters discriminate: corruption shows
+   connfails climbing with brownouts/panics flat; crash aftermath shows
+   panics climbing.
+
+Because corruption comes from power loss during writes, a cold power cycle
+after flashing is still cheap insurance, and stable power matters most for
+boards that write flash often. See AGENTS.md for the full taxonomy.
 
 ## After the first flash
 

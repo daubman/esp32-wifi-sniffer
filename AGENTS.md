@@ -1,42 +1,92 @@
-# ESP32 Wi-Fi Sniffer - Agent & Operator Guide
+# ESP32 Wi-Fi Sniffer - Operator Guide
 
-Hard-won operational lessons for this fleet. Read before debugging any board
-behavior, flashing, or changing the firmware. Every entry cost real hours.
+Hard-won operational lessons from running a multi-board fleet of these for
+months. Read before debugging any board behavior, flashing, or changing the
+firmware. Every entry cost real hours; most cost them in the wrong place
+first, which is why they are written down.
 
-## Fleet hardware reality
+## Clone-board hardware reality
 
-The fleet is NOT uniform. Board revisions differ in ways that matter:
+Cheap ESP32-S3 dev boards are NOT uniform, even within one order. Traits
+that vary and matter:
 
-| trait | varies across fleet | consequence |
+| trait | varies across boards | consequence |
 |---|---|---|
-| flash size | 8MB and 16MB both exist | images built for 16MB assert at boot on 8MB boards: `spi_flash: Detected size(8192k) smaller than the size in the binary image header` then a boot loop with zero successful boots. The fleet image is universal 8MB - the 16MB boards boot it fine and waste the rest. Never build 16MB. |
-| flash brand | `boya` (budget clone) seen on at least one board | unproven as a failure source, but note it in boot logs when a board misbehaves |
+| flash size | 8MB and 16MB both exist, indistinguishable from outside | images built for 16MB assert at boot on 8MB boards: `spi_flash: Detected size(8192k) smaller than the size in the binary image header`, then a boot loop with zero successful boots. Build the universal 8MB image - 16MB boards boot it fine and waste the rest. Never build 16MB. |
+| flash brand | budget brands (e.g. `boya`) mixed into nominally identical batches | correlated with the flash-corruption syndrome below. Note the brand from the boot banner when a board misbehaves; prefer name-brand flash when buying. |
 | USB bridge quality | some bridges corrupt esptool stub uploads (`Failed to write to target RAM (result was 0107: Checksum error)`) | never flash through the bridge port - park via bridge, flash via native port. `tools/sniffer_flash.py` does this correctly. |
-| MAC OUI | at least three batches: `68:b6:b3`, `94:a9:90`, `30:ed:a0` | useful for telling board revisions apart at a glance |
+| MAC OUI | multiple batches even in one purchase | useful for telling board revisions apart at a glance |
 
-USB port roles on dual-port boards: the **native** port (short name like
-`usbmodem101`) is the flash/download path; the **bridge** port (long hex name)
-carries the console and the DTR/RTS reset lines. esptool's `hard resetting via
-RTS pin` does NOT propagate through the native port - a freshly flashed board
-often sits in download mode until power-cycled or reset through the bridge.
+USB port roles on dual-port boards: the **native** port (short device name
+like `usbmodem101`) is the flash/download path; the **bridge** port (long
+hex name) carries the console and the DTR/RTS reset lines. esptool's
+`hard resetting via RTS pin` does NOT propagate through the native port -
+a freshly flashed board often sits in download mode until power-cycled or
+reset through the bridge.
 
-Per-board inventory as measured (update when a new board is opened):
+Keep a per-board inventory (flash size, flash brand, OUI batch, position).
+When a board misbehaves, the first question is always whether it is
+hardware-different from the healthy ones, and you cannot answer that from
+memory. Read flash size and brand off the boot banner at first power-up and
+write them down.
 
-| board | flash | silicon batch | notes |
-|---|---|---|---|
-| sniffer-0f3920 (kasa strip) | 16MB | 68:b6:b3 | fleet anchor, longest healthy runtime |
-| sniffer-338db0 | 16MB | 30:ed:a0 | validation hero board |
-| sniffer-33d128 | 8MB, boya flash | 68:b6:b3 | first known 8MB unit - never booted a 16MB image |
-| sniffer-33d4c4 | 8MB | 68:b6:b3 | second 8MB unit - same boot-loop-until-universal-build history |
-| sniffer-1a3a20 | 16MB, boya flash | 68:b6:b3 | boots 16MB images fine - not an 8MB unit; wedged silent after 17h dark on pre-fix firmware, alive on reset |
-| sniffer-20bb9c | unverified | 68:b6:b3 | flash size still unverified - catch the boot banner at next console attach |
+## The flash-corruption syndrome: scan-fine / auth-dead
 
-Position rotation 2026-12-10 (evening): 0f3920=kasa-strip, 338db0=fan,
-33d128=outside-back, 33d4c4=c-120-basement, 20bb9c=gym (unhealthy - dark
-hours, boots=12 with max uptime 36s = early deaths at that outlet or deep
-marginality), 1a3a20=upstairs-bedroom-exterior-wall-center (first upstairs
-measurement point; hears Main ch6 -34 louder than Upstairs ch11 -44 through
-the exterior wall, Verizon neighbor ch1 audible at -61 up there).
+The single most expensive diagnosis in this fleet's history, and the one
+most likely to be misdiagnosed as dead hardware. A board was within hours
+of being thrown out when the actual cure took ten minutes.
+
+**Signature** (all of these together):
+
+- scanning works perfectly - surveys hear every AP at strong RSSI
+- 100% of association attempts die in AUTH_EXPIRE (reason=2) on every AP,
+  every channel, at any distance including 2m line-of-sight
+- sibling boards on identical firmware connect flawlessly
+- blackbox shows rising `connfails` over days while `brownouts=0 panics=0
+  wdt=0` - no crashes, no power events, just connect failures compounding
+- boot log shows `phy_init: saving new calibration data due to checksum
+  failure` - the RF calibration in flash is corrupt and being regenerated
+  every boot
+
+**Root cause**: corrupted flash contents, not dead silicon. Power loss
+mid-flash-write corrupts the sector being written; phy calibration and NVS
+live in flash; a radio transmitting with corrupt calibration emits frames
+APs cannot decode. RX is unaffected, which is what makes it look like a
+one-way hardware failure. It degrades progressively because the failure
+itself causes restart storms, and every restart writes flash again, often
+on the same unstable power that caused the original corruption. Budget
+flash (boya) appears worse at in-place rewrite recovery: the driver's own
+checksum-regeneration path kept running every boot without curing it.
+
+**The cure**: full flash erase, then reflash:
+
+```sh
+esptool --chip esp32s3 -p <native-port> erase_flash
+python3 tools/sniffer_flash.py --bin-dir <dir>
+```
+
+The board in question went from 100% auth failure to associated-in-40ms,
+IP-in-1.2s, publishing normally, and has been clean since.
+
+**Diagnostic discipline this cost us**:
+
+1. Before concluding hardware death, eliminate firmware as a variable with
+   the esp-idf reference station example (`examples/wifi/getting_started/station`).
+   It is the canonical minimal connect-and-hold firmware. On the corrupt
+   board it failed identically - which is precisely what proved the fault
+   lived below the application, in flash state rather than sniffer code.
+2. The clone-board folklore about reducing TX power to fix auth loops does
+   not apply to this syndrome - it was tested at length (down to 8.5dBm)
+   and did nothing, because the problem is malformed frames, not power.
+   Do not cargo-cult TX power reduction at it.
+3. Power instability is the upstream trigger, not the direct killer. The
+   board's blackbox had zero brownouts in 333 boots - power mattered
+   because of what it did to flash, not because of brownout resets. Good
+   bricks and stable outlets are cheap insurance for any duty-cycling
+   device that writes NVS.
+4. `connfails` trending upward over days is the prodrome. If your
+   monitoring can catch it there, you can erase-and-reflash at leisure
+   instead of after death.
 
 ## The crash taxonomy - symptom to cause
 
@@ -44,6 +94,7 @@ the exterior wall, Verizon neighbor ch1 audible at -61 up there).
 |---|---|---|
 | boot dies in the publish window, rr=PANIC, no coherent backtrace, uptime at publish NEVER exceeds one cycle (~30s) | stack overflow in main task | lifetime panics counter climbing in the blackbox while brownouts stay zero. The overflow destroys the stack the backtrace prints from - absence of backtrace is itself the signature. |
 | authfail/assocfail storms on a board that was just crashing | crash aftermath, NOT power or RF | abrupt death mid-publish sends no deauth, so the AP keeps poisoned association state and mishandles the next connect. The failure persists until the AP ages the state out. NEVER diagnose power or RF on a board that is crashing - fix the crash first, then re-measure. |
+| scans perfect, auth universally unanswered, degrading over days, `phy_init` checksum failure at boot | flash corruption (see above) | erase_flash cures it in minutes; nothing else does. |
 | clean console output devolving into binary garbage mid-line within a single open serial session | power rail collapse in progress | host-side baud cannot change mid-session; garbage means the chip's own clock is unstable. Compare: garbage from byte zero of a `cat` capture is a methodology artifact, not evidence (see below). |
 | `bcn_timeout` then disconnect reason=204 seconds after a perfect auth/assoc | radio power starvation OR ap-side eviction, environmental | auth+assoc completing in 100-200ms proves the link budget is fine at connect time; degradation after is sustained-load territory. |
 | board boots, enumerates, but zero console output even after 60s | parked in download mode, never booted the app | esptool sync answers instantly in download mode - use it to discriminate. cure: power cycle. |
@@ -71,46 +122,38 @@ the exterior wall, Verizon neighbor ch1 audible at -61 up there).
    The honest stability signal is the blackbox boot sequence and lifetime
    panic counter, or uptime computed the bss-baseline way.
 
-## Position verification and Omada access
+## Position verification
 
 Verifying a deployed board is actually where you think it is:
 
-1. **Do not use Omada client-list snapshots for sniffers.** They associate
-   only ~10s per 90s publish cycle, so a snapshot shows NOT ASSOCIATED ~85%
-   of the time even for a perfectly healthy board. Snapshots are only useful
-   as positive evidence (an association proves presence), never as negative
-   evidence.
-2. **Use the boards' own beacon surveys.** `sniffer_beacon_rssi_max` in
-   VictoriaMetrics carries per-bssid/per-ssid RSSI labels - what each board
-   hears, at full strength, every cycle. Map bssids to APs with
-   `tools/omada_query.py aps`, then compare which AP dominates at the board
-   versus which AP should dominate at the intended position. The house 2.4
-   GHz map (2026-12): EAP787-Main ch6 base a8:29:48:eb:42:50, EAP772-Upstairs
-   ch11 base 20:23:51:91:9e:f0, EAP723-Gym ch1 base 58:d8:12:f7:e1:db; each
-   ssid gets a derived bssid with the locally-administered bit flipped
-   (e.g. ae vs a8). Verify against the live controller before trusting this
-   table - APs get swapped.
-3. **Exterior positions read as uniform attenuation** - every indoor AP drops
-   ~10-20 dB versus interior positions. If one AP is weak and others strong,
-   the board is probably inside near the strong ones, not outside.
+1. **Do not use controller client-list snapshots for sniffers.** They
+   associate only a few seconds per publish cycle, so a snapshot shows
+   NOT ASSOCIATED most of the time even for a perfectly healthy board.
+   Snapshots are only useful as positive evidence (an association proves
+   presence), never as negative evidence.
+2. **Use the boards' own beacon surveys.** Each board publishes what it
+   hears per BSSID/SSID at full strength every cycle. Map BSSIDs to APs
+   (on Omada, `tools/omada_query.py aps`), then compare which AP dominates
+   at the board versus which AP should dominate at the intended position.
+   Useful universal detail: with multiple SSIDs per AP radio, each SSID
+   typically gets a derived BSSID with the locally-administered bit flipped
+   relative to the radio's base MAC. Verify against your live controller
+   before trusting any written-down table - APs get swapped.
+3. **Exterior positions read as uniform attenuation** - every indoor AP
+   drops ~10-20 dB versus interior positions. If one AP is weak and others
+   strong, the board is probably inside near the strong ones, not outside.
 
-Omada access mechanics live in `tools/omada_query.py` (auth, headers,
-macvlan reachability constraint, result-shape quirks) - read its docstring
-before writing anything new against the controller. It must run on the
-inspiron or another host that can route to 192.168.7.11.
+## Wedge signature - an AP radio that cannot accept new clients
 
-## Wedge signature - a radio that cannot accept new clients
-
-Verified on EAP787-Main 2.4GHz 2026-12-10, after it silently degraded the
-house for weeks: an AP radio's new-association path can die while beacons,
-existing associations, controller status, and data throughput all stay green.
-Signature, in detection order:
+Verified on a TP-Link Omada EAP 2.4GHz radio 2026-12-10, after it silently
+degraded the network for weeks: an AP radio's new-association path can die
+while beacons, existing associations, controller status, and data throughput
+all stay green. Signature, in detection order:
 
 1. **Zero successful joins on the ap/band for hours-days while sibling APs
-   join clients constantly.** This is the ONLY reliable signal, and netmgr
-   now alerts on it (netmgr_omada_ap_join_last_seen + WifiApJoinPathDead).
-   Nothing in the controller UI, AP status pages, or SNMP-style health
-   exposes it.
+   join clients constantly.** This is the only reliable signal, and it is
+   worth alerting on. Nothing in the controller UI, AP status pages, or
+   SNMP-style health exposes it.
 2. Zero rejection events too - attempts die before the controller-visible
    stage, so the absence is total silence, not failures.
 3. Established associations persist with normal uptimes and traffic - the
@@ -120,8 +163,8 @@ Signature, in detection order:
    nothing wrong.
 5. Affected clients probe the AP's channel fine (verified in fleet probe
    captures) but never complete association. They then crowd onto the
-   remaining APs - the house's inverted load distribution was a SYMPTOM,
-   not a steering problem.
+   remaining APs - an inverted load distribution across APs was a SYMPTOM
+   of the wedge, not a steering problem.
 
 Fix: reboot the AP. Joins resume within minutes. If it recurs, suspect AP
 firmware and update before rebooting.
@@ -131,22 +174,21 @@ firmware and update before rebooting.
 Per-device tracked stats count DATA frames only. A device that is scanning,
 probing, or looping in association retries emits ONLY management frames and
 looks exactly like a powered-off device in tracked metrics. Two false
-diagnoses in one evening (2026-12-10) came from this: a lock-rejected camera
-hammering its cached APs every few minutes read as "radio parked, needs
-power cycle" - it was never silent at all. Correction procedure before ever
-concluding a device is quiet: check the probe tables (per-mac probe entries
-publish in the mqtt probes payload even when not metricized) and Omada
-event history. Firmware now counts mgmt subtypes per tracked mac
+diagnoses in one evening came from this: a lock-rejected camera hammering
+its cached APs every few minutes read as "radio parked, needs power cycle" -
+it was never silent at all. Correction procedure before ever concluding a
+device is quiet: check the probe tables (per-mac probe entries publish in
+the mqtt probes payload even when not metricized) and controller event
+history. Firmware now counts mgmt subtypes per tracked mac
 (probe_wild/probe_dir/auth/assoc/deauth_tx/deauth_rx/other) so this class
 of mistake is structurally impossible going forward.
 
 ## Detection playbook - cheapest truth first
 
-1. **Metrics before console**: `sniffer_last_publish_age_seconds` for aliveness,
-   `sniffer_uptime_seconds` at publish for boot survival. THE key health
-   signal: uptime at publish exceeding one duty cycle (>60-90s). A fleet where
-   every publish reports uptime <30s is crash-looping even when publishes
-   look regular.
+1. **Metrics before console**: publish-age for aliveness, uptime-at-publish
+   for boot survival. THE key health signal: uptime at publish exceeding one
+   duty cycle. A fleet where every publish reports uptime under one cycle is
+   crash-looping even when publishes look regular.
 2. **Blackbox before theories**: any retrieved board prints its flight
    recorder at boot before anything else runs - boot history with reset
    reasons, wifi failure events (authfail/deauth/noip with 802.11 reason
@@ -157,9 +199,10 @@ of mistake is structurally impossible going forward.
    - severe rail collapses register as `poweron` NOT `brownout` - the detector only catches droops inside its own envelope, so brownouts=0 with young poweron deaths is still power evidence
    - events of the final partial cycle are lost in a hard death (writes are deferred out of radio-active contexts by design); the boot record always survives because it is written at the NEXT boot
 3. **Console capture done right**: use `tools/sniffer_console.py`, never raw
-   `cat /dev/cu.*` - cat does not configure baud, so capture contents depend on
-   whatever the previous session left behind and produce garbage-from-byte-zero
-   artifacts that look like hardware failure and are not.
+   `cat` on the serial device - cat does not configure baud, so capture
+   contents depend on whatever the previous session left behind and produce
+   garbage-from-byte-zero artifacts that look like hardware failure and are
+   not.
 4. **Experiment discipline**: moving a board between power sources conflates
    the power variable with the cold-boot variable. A board that "works on wall
    power but not laptop power" may simply have been power-cycled clean. Design
@@ -183,8 +226,8 @@ of mistake is structurally impossible going forward.
    `esp_wifi_stop`, plus before every intentional restart. Writing flash with
    the radio live stretches the cache-off window into the radio path.
 3. **Uptime-at-publish is the fleet health metric.** Add it to any dashboard
-   or alert. publishes with uptime<30s repeating = crash loop, no matter how
-   regular the publishes look.
+   or alert. publishes with uptime under one cycle repeating = crash loop, no
+   matter how regular the publishes look.
 4. **OTA rollback is load-bearing.** Unvalidated firmware reverts after
    repeated publish failure; validation requires two good publishes. Do not
    weaken either gate - they are why a bad push is an inconvenience instead of
@@ -196,7 +239,8 @@ sdkconfig.defaults only seeds a FRESH sdkconfig. Once generated, sdkconfig
 is authoritative and never re-reads the defaults - a build host cloned in
 the 16MB era keeps producing 16MB-header images forever, even after the
 repo moves to universal 8MB. The image header byte 3 high nibble carries
-the size (3=8MB, 4=16MB): check it with `python3 -c "print(hex(open('build/wifi_sniffer.bin','rb').read()[3]))"`
+the size (3=8MB, 4=16MB): check it with
+`python3 -c "print(hex(open('build/wifi_sniffer.bin','rb').read()[3]))"`
 before every OTA publish - must be 0x3x for the universal fleet image.
 A 16MB-header image assert-loops every 8MB board it touches. OTA does not
 update the bootloader, but do not rely on that saving you: treat anything
@@ -211,11 +255,12 @@ does not appear within 20s of flash completion, power-cycle the board - do not
 re-flash blindly. If esptool cannot sync at all: hold BOOT while plugging in,
 release after two seconds, flash inside the download-mode window.
 
-## Omada controller trap (cross-project, cost real time here)
+## Omada controller trap
 
 Omada PATCH endpoints return `ec=0 Success` for bodies with WRONG field names
 - the unknown fields are silently ignored and nothing changes. The client
 lock field is `clientLockToApSetting`, and the rejection event string
 "blocked by MAC block/MAC Filter/Lock To AP" covers three different mechanisms
 generically. Always read state back after a write; never trust the success
-response. Canonical detail lives in the netmgr repo AGENTS.md.
+response. The verified working auth chain and endpoint shapes are documented
+in the `tools/omada_query.py` docstring.

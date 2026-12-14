@@ -1,0 +1,121 @@
+# unit tests for the sniffer exporter. drives process_message directly -
+# no broker needed. run: pytest test_sniffer_exporter.py
+import json, time, os, importlib, sys
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+import sniffer_exporter as ex
+
+
+@pytest.fixture(autouse=True)
+def clean_state(tmp_path, monkeypatch):
+    with ex.lock:
+        ex.state.clear()
+        ex.arrival.clear()
+        ex.presence.clear()
+    monkeypatch.setattr(ex, "CAPTURE_DIR", str(tmp_path / "captures"))
+    yield
+
+
+def stats_payload(**over):
+    p = {
+        "up": 33, "rr": 3, "boots": 5, "sniffms": 24000, "ts": 1796842600,
+        "fw": "test-fw", "seq": 7, "connfails": 0,
+        "cb": 1000, "lmiss": 0, "drops": 0,
+        "ch": [{"c": 6, "m": 10, "d": 50, "x": 5, "e": 1, "r": 4, "ra": -50,
+                "rm": -40, "air": 5000, "ht": 3, "nf": -80, "nfx": -70,
+                "dwe": 2000, "de": 0}],
+        "talk": [], "tracked": [],
+    }
+    p.update(over)
+    return json.dumps(p).encode()
+
+
+def test_stats_message_produces_freshness_metrics():
+    ex.process_message("sniffer/sniffer-aabbcc/stats", stats_payload())
+    body = ex.render()
+    assert 'sniffer_last_publish_timestamp{device="sniffer-aabbcc"}' in body
+    assert 'sniffer_last_publish_age_seconds{device="sniffer-aabbcc"}' in body
+    assert 'sniffer_epoch_seq{device="sniffer-aabbcc"} 7' in body
+    assert 'sniffer_firmware_info{device="sniffer-aabbcc",version="test-fw"} 1' in body
+    assert 'sniffer_connect_failures{device="sniffer-aabbcc"} 0' in body
+
+
+def test_age_reflects_arrival_time():
+    ex.process_message("sniffer/sniffer-aabbcc/stats", stats_payload())
+    with ex.lock:
+        ex.arrival["sniffer-aabbcc"] = time.time() - 400
+    body = ex.render()
+    for line in body.splitlines():
+        if line.startswith("sniffer_last_publish_age_seconds"):
+            age = float(line.rsplit(" ", 1)[1])
+            assert 390 < age < 410
+            break
+    else:
+        pytest.fail("no age metric rendered")
+
+
+def test_old_firmware_stats_without_seq_still_renders():
+    # pre-update firmware lacks seq/connfails - exporter must not break,
+    # freshness must still be stamped. this is the fleet-during-rollout case.
+    p = json.loads(stats_payload())
+    del p["seq"]
+    del p["connfails"]
+    ex.process_message("sniffer/sniffer-old000/stats", json.dumps(p).encode())
+    body = ex.render()
+    assert 'sniffer_last_publish_timestamp{device="sniffer-old000"}' in body
+    assert 'sniffer_epoch_seq{device="sniffer-old000"} 0' in body
+
+
+def test_presence_online_offline():
+    ex.process_message("sniffer/sniffer-aabbcc/state", b"online")
+    assert 'sniffer_online{device="sniffer-aabbcc"} 1' in ex.render()
+    ex.process_message("sniffer/sniffer-aabbcc/state", b"offline")
+    assert 'sniffer_online{device="sniffer-aabbcc"} 0' in ex.render()
+
+
+def test_capture_spooled_to_jsonl_and_stamps_freshness(tmp_path):
+    cap = {"id": "t1", "seq": 0, "last": 1, "frames": [[1, 0, 4, -40, 6, 100, "aabbccddeeff", "112233445566"]]}
+    ex.process_message("sniffer/sniffer-aabbcc/capture", json.dumps(cap).encode())
+    path = str(ex.CAPTURE_DIR) + "/sniffer-aabbcc-t1.jsonl"
+    assert os.path.exists(path)
+    rows = [json.loads(l) for l in open(path)]
+    assert len(rows) == 1
+    assert rows[0]["id"] == "t1"
+    assert rows[0]["frames"] == cap["frames"]
+    assert 'sniffer_last_publish_timestamp{device="sniffer-aabbcc"}' in ex.render()
+
+
+def test_malformed_json_does_not_crash_or_poison():
+    ex.process_message("sniffer/sniffer-aabbcc/stats", b"{not json")
+    ex.process_message("sniffer/sniffer-aabbcc/stats", stats_payload())
+    body = ex.render()
+    assert 'sniffer_epoch_seq{device="sniffer-aabbcc"} 7' in body
+
+
+def test_unescaped_control_chars_in_ssid_beacons():
+    # ssids arrive json-escaped by firmware, but a zero-length or control-char
+    # payload must never wedge processing of subsequent messages
+    bad = json.dumps({"n": 1, "aps": [{"b": "aa:bb:cc:dd:ee:ff", "s": "xá", "rssi": -40, "last": -41, "rxch": 6, "apch": 6, "cnt": 3, "ies": []}]}).encode()
+    ex.process_message("sniffer/sniffer-aabbcc/beacons", bad)
+    ex.process_message("sniffer/sniffer-aabbcc/stats", stats_payload())
+    assert 'sniffer_epoch_seq{device="sniffer-aabbcc"} 7' in ex.render()
+
+
+def test_wrong_topic_shape_ignored():
+    ex.process_message("sniffer", b"{}")
+    ex.process_message("sniffer/a/b/c", b"{}")
+    ex.process_message("other/sniffer-x/stats", stats_payload())  # wrong root prefix is fine - any 3-part topic
+    assert ex.render().count("sniffer_last_publish_timestamp") >= 1
+
+
+def test_beacons_payload_render():
+    # render contract: per-device metrics are emitted only when a stats payload
+    # exists - beacons/probes ride along with it. stats always exists in
+    # practice since every epoch publishes it first.
+    ex.process_message("sniffer/sniffer-aabbcc/stats", stats_payload())
+    b = json.dumps({"n": 1, "aps": [{"b": "aa:bb:cc:dd:ee:ff", "s": "TestNet", "rssi": -42,
+                                      "last": -45, "rxch": 6, "apch": 6, "cnt": 9, "ies": [0, 1]}]}).encode()
+    ex.process_message("sniffer/sniffer-aabbcc/beacons", b)
+    body = ex.render()
+    assert 'sniffer_beacon_rssi_max{device="sniffer-aabbcc",bssid="aa:bb:cc:dd:ee:ff",ssid="TestNet",channel="6"} -42' in body

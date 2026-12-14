@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""Query the Omada controller: AP inventory, BSSID map, client associations.
+"""Query an Omada controller: AP inventory, BSSID map, client associations.
 
-VERIFIED API MECHANICS (2026-12-11, controller fw current) - do not rediscover:
+VERIFIED API MECHANICS (2026-12, current controller firmware) - hard-won,
+do not rediscover:
 
-1. Reachability: the controller lives on macvlan IP 192.168.7.11, reachable
-   only from the Inspiron (macvlan-shim). Run this ON the inspiron:
-       scp tools/omada_query.py 192.168.7.31:/tmp/ && ssh 192.168.7.31 python3 /tmp/omada_query.py aps
-
-2. Auth, two modes, bearer strongly preferred:
-   a. OAUTH BEARER (works, use this): POST {base}/openapi/authorize/token
+1. Auth, two modes, bearer strongly preferred:
+   a. OAUTH BEARER (use this): POST {base}/openapi/authorize/token
       with params grant_type=client_credentials and json body
       {"client_id","client_secret","omadacId"} -> result.accessToken.
       Every subsequent request carries header
       "Authorization: AccessToken=<token>"  (yes, that odd literal format,
       NOT "Bearer <token>"). No login-freeze risk, no cookies, no csrf.
+      Create the client id/secret in the controller's platform integration
+      settings.
    b. SESSION FALLBACK: POST {base}/{cid}/api/v2/login with json
       {"username","password"} -> result.token used BOTH as the Csrf-Token
       header AND session cookies; "Omada-Request-Source: web-local" header
       required. Repeated logins can trip the controller's -30119 account
       freeze - this is why bearer is preferred.
 
-3. DATA ENDPOINTS - the crucial fact: the legacy /api/v2/sites/{site}/clients
+2. DATA ENDPOINTS - the crucial fact: the legacy /api/v2/sites/{site}/clients
    endpoint is DEAD in current firmware (returns errorCode -1 or empty).
    ALL list endpoints must go through the /openapi/v1/ root, which accepts
    BOTH auth modes:
@@ -33,14 +32,15 @@ VERIFIED API MECHANICS (2026-12-11, controller fw current) - do not rediscover:
    rows carry siteId (bearer) or id (session) - accept either key.
    omadacId comes from the unauthenticated GET {base}/api/info.
 
-4. Response-shape quirks: result is sometimes a bare list, sometimes a dict
+3. Response-shape quirks: result is sometimes a bare list, sometimes a dict
    with .data - both are handled below. devices rows include per-radio
    bssids only in some shapes; `aps` falls back gracefully.
 
 Credentials: OMADA_URL / OMADA_USER / OMADA_PASS and optionally
 OMADA_CLIENT_ID / OMADA_CLIENT_SECRET, from env vars or a .env file
-(default search: /opt/stacks/netmgr/.env on the inspiron, ./.env locally,
-or --env PATH). The netmgr .env on the inspiron has all five.
+(./.env by default, or --env PATH). Note that write endpoints are a
+separate trap: PATCH returns success for unknown field names while
+silently ignoring them - always read state back after a write.
 
 Subcommands:
   aps                AP inventory: name, model, base mac, per-ssid BSSIDs
@@ -48,10 +48,10 @@ Subcommands:
   find MAC [MAC...]  association state for specific macs (any format)
   sniffers           one-shot: all sniffer-* macs, ap + rssi if associated
 
-Sniffers are only associated ~10s per 90s publish cycle, so a single
-'clients' or 'sniffers' snapshot usually shows them NOT ASSOCIATED. That is
-expected, not an error. For position verification use the beacon-survey
-metrics in VictoriaMetrics instead - see AGENTS.md.
+Sniffers are only associated during their brief uplink window each duty
+cycle, so a single 'clients' or 'sniffers' snapshot usually shows them
+NOT ASSOCIATED. That is expected, not an error. For position verification
+use the beacon-survey metrics instead - see AGENTS.md.
 """
 
 import argparse
@@ -243,7 +243,7 @@ def main():
 
     envpath = args.env
     if not envpath:
-        for cand in ('/opt/stacks/netmgr/.env', './.env'):
+        for cand in ('./.env', os.path.expanduser('~/.omada.env')):
             if os.path.exists(cand):
                 envpath = cand
                 break
