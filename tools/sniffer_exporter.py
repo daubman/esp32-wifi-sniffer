@@ -193,7 +193,10 @@ def main():
     ap.add_argument("--listen", type=int, default=9109)
     args = ap.parse_args()
 
+    last_msg_at = [time.time()]
+
     def on_msg(c, u, m):
+        last_msg_at[0] = time.time()
         process_message(m.topic, m.payload)
 
     cl = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
@@ -203,6 +206,20 @@ def main():
     cl.connect(args.host, args.port, 10)
     cl.subscribe("sniffer/#")
     cl.loop_start()
+
+    def watchdog():
+        # 2026-12-24: a network blip during the controller upgrade killed
+        # the broker TCP connection silently - loop_start never noticed,
+        # metrics froze for 7h while the fleet published normally. Boards
+        # publish every ~30s, so minutes of total silence means the pipe
+        # is broken, not the fleet. Exit and let the container restart
+        # policy rebuild the connection from scratch.
+        while True:
+            time.sleep(30)
+            if time.time() - last_msg_at[0] > 300:
+                os._exit(1)
+
+    threading.Thread(target=watchdog, daemon=True).start()
     HTTPServer(("0.0.0.0", args.listen), Handler).serve_forever()
 
 if __name__ == "__main__":
