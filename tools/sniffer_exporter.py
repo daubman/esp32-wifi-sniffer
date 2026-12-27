@@ -23,6 +23,24 @@ lock = threading.Lock()
 
 CAPTURE_DIR = os.environ.get("CAPTURE_DIR", "/data/captures")
 
+# own-network ssids, for deauth own/foreign separation. a deauth frame carries
+# no ssid - separation is by bssid/mac. the own-bssid set is built dynamically
+# from the fleet's own beacon surveys: every bssid observed broadcasting one of
+# these ssids (covers base macs and derived per-ssid bssids automatically, and
+# tracks ap swaps/channel moves with zero config). override via env.
+OWN_SSIDS = set(x for x in os.environ.get("OWN_SSIDS", "C1EveryDay,IoT24,7Larsen").split(",") if x)
+
+
+def own_bssids(snap):
+    # union across all devices - a bssid heard by any board counts. boards
+    # roam and positions differ, so the union is the complete census.
+    own = set()
+    for _dev, topics in snap.items():
+        for ap_ in (topics.get("beacons") or {}).get("aps", []):
+            if ap_.get("s") in OWN_SSIDS and ap_.get("b"):
+                own.add(ap_["b"].lower())
+    return own
+
 def esc(v):
     return str(v).replace("\\", "\\\\").replace('"', '\\"')
 
@@ -60,6 +78,7 @@ def render():
         arr = dict(arrival)
         pres = dict(presence)
     now = time.time()
+    ownset = own_bssids(snap)
     for dev in sorted(set(list(snap) + list(arr) + list(pres))):
         lbl = 'device="%s"' % esc(dev)
         if dev in arr:
@@ -131,6 +150,29 @@ def render():
             out.append('sniffer_tracked_rssi_max{%s} %d' % (tl, t.get("rssi", 0)))
             for kind, key in (("probe_wild","pw"),("probe_dir","pd"),("auth","au"),("assoc","as"),("deauth_tx","dt"),("deauth_rx","dr"),("other","mo")):
                 out.append('sniffer_tracked_mgmt_frames{%s,kind="%s"} %d' % (tl, kind, t.get(key, 0)))
+        # deauth/disassoc attribution, classified own vs foreign. the firmware
+        # publishes a per-epoch victim table (dea: target/source/count); the
+        # raw channel aggregate cannot tell a neighbor's eviction storm from
+        # our own clients being mass-disconnected - 2026-12-25 measured 37k
+        # foreign deauths overnight against 14 own-network reconnects.
+        # classes: own_tx = our ap deauthed a client (evictions, wedges, and
+        # forged attacks spoofing our bssids - all correctly alarming);
+        # own_rx = a client deauthed from our ap (mostly normal departures,
+        # including the fleet's own duty-cycle departures); foreign = neither
+        # party ours (neighborhood churn - context, never a page).
+        cls_counts = {"own_tx": 0, "own_rx": 0, "foreign": 0}
+        for d in s.get("dea", []):
+            src = (d.get("s") or "").lower()
+            tgt = (d.get("t") or "").lower()
+            n = d.get("n", 0)
+            if src in ownset:
+                cls_counts["own_tx"] += n
+            elif tgt in ownset:
+                cls_counts["own_rx"] += n
+            else:
+                cls_counts["foreign"] += n
+        for cls, cnt in sorted(cls_counts.items()):
+            out.append('sniffer_deauth_attr_frames{%s,class="%s"} %d' % (lbl, cls, cnt))
         for t in s.get("talk", []):
             tl = '%s,mac="%s",channel="%d"' % (lbl, esc(t.get("m", "")), t.get("ch", 0))
             out.append('sniffer_talker_airtime_us{%s} %d' % (tl, t.get("air", 0)))
