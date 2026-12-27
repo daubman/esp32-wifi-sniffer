@@ -255,6 +255,30 @@ does not appear within 20s of flash completion, power-cycle the board - do not
 re-flash blindly. If esptool cannot sync at all: hold BOOT while plugging in,
 release after two seconds, flash inside the download-mode window.
 
+## Where correct flash artifacts come from - never trust a saved package
+
+The four files needed (bootloader.bin, partition-table.bin,
+ota_data_initial.bin, wifi_sniffer.bin) must be pulled FRESH from the build
+tree at flash time: `/home/adaubman/esp32-wifi-sniffer/build/` on the
+Inspiron (bootloader and partition-table live in build/bootloader/ and
+build/partition_table/). They are also reproducible any time with
+`idf.py build`. Do NOT keep or reuse a saved flash package: a stashed
+`flashpkg/` in the old pre-rename checkout went stale within days of the
+16MB-to-8MB migration and carried a 16MB-header app (0x4f) that would have
+assert-looped every 8MB board it touched. It was deleted 2026-12-26 after
+exactly that near-miss. Whatever the source, verify the universal-image
+header byte before every flash (must be 0x3x):
+
+```sh
+python3 -c "print(hex(open('wifi_sniffer.bin','rb').read()[3]))"
+```
+
+Single-port reality (verified 2026-12-26 on the mac): a board connected by
+one cable shows only the native short-named port, and modern esptool enters
+download mode through it automatically - the erase+write-flash sequence
+completes with no bridge-parking dance at all. sniffer_console.py still
+captures the boot fine through the same port.
+
 ## Omada controller trap
 
 Omada PATCH endpoints return `ec=0 Success` for bodies with WRONG field names
