@@ -161,18 +161,34 @@ def render():
         # including the fleet's own duty-cycle departures); foreign = neither
         # party ours (neighborhood churn - context, never a page).
         cls_counts = {"own_tx": 0, "own_rx": 0, "foreign": 0}
+        # distinct victims matter more than raw frames: unicast deauths are
+        # acked and retried at the mac layer, so one flapping client inflates
+        # frame counts severalfold while a mass event (radio reset, band-steer
+        # sweep) is what actually deserves a page. 2026-12-29: 1855 frames in
+        # one epoch traced to single-digit victim counts.
+        cls_victims = {"own_tx": {}, "own_rx": {}, "foreign": {}}
         for d in s.get("dea", []):
             src = (d.get("s") or "").lower()
             tgt = (d.get("t") or "").lower()
             n = d.get("n", 0)
             if src in ownset:
-                cls_counts["own_tx"] += n
+                cls = "own_tx"
             elif tgt in ownset:
-                cls_counts["own_rx"] += n
+                cls = "own_rx"
             else:
-                cls_counts["foreign"] += n
+                cls = "foreign"
+            cls_counts[cls] += n
+            if tgt:
+                cls_victims[cls][tgt] = cls_victims[cls].get(tgt, 0) + n
         for cls, cnt in sorted(cls_counts.items()):
             out.append('sniffer_deauth_attr_frames{%s,class="%s"} %d' % (lbl, cls, cnt))
+        for cls in sorted(cls_victims):
+            out.append('sniffer_deauth_attr_victims{%s,class="%s"} %d' % (lbl, cls, len(cls_victims[cls])))
+            # per-victim detail for own classes only - foreign victim churn is
+            # random neighbor noise, not worth the cardinality.
+            if cls != "foreign":
+                for vic, n in sorted(cls_victims[cls].items()):
+                    out.append('sniffer_deauth_victim_frames{%s,class="%s",victim="%s"} %d' % (lbl, cls, esc(vic), n))
         for t in s.get("talk", []):
             tl = '%s,mac="%s",channel="%d"' % (lbl, esc(t.get("m", "")), t.get("ch", 0))
             out.append('sniffer_talker_airtime_us{%s} %d' % (tl, t.get("air", 0)))

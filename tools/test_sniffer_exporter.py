@@ -119,3 +119,24 @@ def test_beacons_payload_render():
     ex.process_message("sniffer/sniffer-aabbcc/beacons", b)
     body = ex.render()
     assert 'sniffer_beacon_rssi_max{device="sniffer-aabbcc",bssid="aa:bb:cc:dd:ee:ff",ssid="TestNet",channel="6"} -42' in body
+
+
+def test_deauth_victim_metrics_distinct_counts_and_detail():
+    # one victim hammered with retries plus a second victim hit once:
+    # frames sum high, victim count 2 - the alert-relevant distinction.
+    beacons = json.dumps({"aps": [{"b": "20:23:51:91:9e:f0", "s": "C1EveryDay", "apch": 6, "rssi": -50}]}).encode()
+    ex.process_message("sniffer/sniffer-aabbcc/beacons", beacons)
+    dea = [
+        {"t": "aa:bb:cc:dd:ee:ff", "s": "20:23:51:91:9e:f0", "n": 150},
+        {"t": "11:22:33:44:55:66", "s": "20:23:51:91:9e:f0", "n": 3},
+        {"t": "99:88:77:66:55:44", "s": "01:02:03:04:05:06", "n": 40},
+    ]
+    ex.process_message("sniffer/sniffer-aabbcc/stats", stats_payload(dea=dea))
+    body = ex.render()
+    assert 'sniffer_deauth_attr_frames{device="sniffer-aabbcc",class="own_tx"} 153' in body
+    assert 'sniffer_deauth_attr_victims{device="sniffer-aabbcc",class="own_tx"} 2' in body
+    assert 'sniffer_deauth_victim_frames{device="sniffer-aabbcc",class="own_tx",victim="aa:bb:cc:dd:ee:ff"} 150' in body
+    assert 'sniffer_deauth_victim_frames{device="sniffer-aabbcc",class="own_tx",victim="11:22:33:44:55:66"} 3' in body
+    # foreign victims get the aggregate count but no per-victim detail series
+    assert 'sniffer_deauth_attr_victims{device="sniffer-aabbcc",class="foreign"} 1' in body
+    assert 'victim="99:88:77:66:55:44"' not in body
