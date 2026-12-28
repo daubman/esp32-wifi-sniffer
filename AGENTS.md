@@ -255,6 +255,23 @@ does not appear within 20s of flash completion, power-cycle the board - do not
 re-flash blindly. If esptool cannot sync at all: hold BOOT while plugging in,
 release after two seconds, flash inside the download-mode window.
 
+### The strict cold-first-boot variant, and its documented negative result
+
+The strictest cure attempt for scan-fine/auth-dead is: erase, flash with
+`--after no_reset` (esptool never resets, so the board cannot warm-boot on the
+new flash), then a true cold power cycle as the first boot the flash ever
+executes. Theory: phy calibration values written by a warm first boot are bad
+and persistent, so only a cold first boot loads clean calibration.
+
+Verdict on sniffer-20bb9c (2026-12-29): **did not cure it**. Identical failure
+after the strict procedure - scan loud, auth timeouts (reason 2), DHCP
+broadcasts never land, disconnect 204. With erase + correct images + cold first
+boot all exhausted, the remaining explanation is the clone RF front-end itself:
+channel-selective TX degradation, progressive over weeks, fatal. Board retired
+to parts. Do not repeat the full procedure ladder on future boards past the
+first erase+reflash+cold-boot failure - one attempt of the strict variant is
+enough to reach the hardware verdict.
+
 ## Where correct flash artifacts come from - never trust a saved package
 
 The four files needed (bootloader.bin, partition-table.bin,
