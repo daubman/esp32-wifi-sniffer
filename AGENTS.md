@@ -286,6 +286,20 @@ progressive over weeks, and nothing software-side touches it. That is clone RF
 hardware decaying. Board retired to parts. Experimental firmware was reverted
 everywhere and never committed or published to OTA.
 
+### The vanilla control - the final word
+
+The cleanest possible experiment was run last: a minimal ESP-IDF STA firmware
+(no promiscuous mode ever, no duty cycling, no scan tricks - connect, log,
+forced reconnect every 5 minutes for attempt statistics, nothing else). This
+controls for EVERYTHING the sniffer workload does to the radio driver. Result
+on 20bb9c: **55 failed connect attempts in 120 seconds, zero successes, zero
+DHCP leases**, reasons 2/201 alternating from the very first post-boot attempt.
+A healthy board connects in under one second on the first try. When a board
+fails the most boring firmware imaginable while sitting in loud signal, the
+verdict needs no further hedging: the radio hardware is done. Keep this test
+in mind as the cheap final arbiter for future marginal boards - one small
+firmware, two minutes of console, no inference chain required.
+
 ## Where correct flash artifacts come from - never trust a saved package
 
 The four files needed (bootloader.bin, partition-table.bin,
