@@ -263,14 +263,28 @@ new flash), then a true cold power cycle as the first boot the flash ever
 executes. Theory: phy calibration values written by a warm first boot are bad
 and persistent, so only a cold first boot loads clean calibration.
 
-Verdict on sniffer-20bb9c (2026-12-29): **did not cure it**. Identical failure
-after the strict procedure - scan loud, auth timeouts (reason 2), DHCP
-broadcasts never land, disconnect 204. With erase + correct images + cold first
-boot all exhausted, the remaining explanation is the clone RF front-end itself:
-channel-selective TX degradation, progressive over weeks, fatal. Board retired
-to parts. Do not repeat the full procedure ladder on future boards past the
-first erase+reflash+cold-boot failure - one attempt of the strict variant is
-enough to reach the hardware verdict.
+Verdict on sniffer-20bb9c (2026-12-28): **did not cure it**. But the hardware
+verdict only became solid after a deeper elimination series, documented here so
+the same ladder never needs repeating:
+
+1. Blackbox timeline showed the board CAN connect and publish (connok ch6 at
+   -48dBm, pubok) - it is marginal, not dead. Beware premature verdicts.
+2. Instrumented scan diagnostic (explicit esp_wifi_scan in the uplink path):
+   STA-mode scan hears our SSID fine at -32/-38dBm in the same second the
+   connect fails. Scan-deafness theory dead, RX passive path proven working.
+3. esp_wifi_set_ps(WIFI_PS_NONE) build: no improvement.
+4. **The decisive experiment - rotated MAC.** A custom MAC must be unicast AND
+   locally-administered (first octet bit1 set, e.g. 0x6a) or esp_wifi_set_mac
+   returns ESP_ERR_WIFI_MAC, and it can only be set while the driver is
+   stopped. Running as 6a:b6:b3:20:bb:9d - an identity the network had never
+   seen, ruling out controller-side flapper suppression - the failure pattern
+   was byte-identical. Network-side theories dead.
+
+What survives: passive RX works, the auth transaction fails (TX path or
+transact-level RX), failures are intermittent not total, degradation was
+progressive over weeks, and nothing software-side touches it. That is clone RF
+hardware decaying. Board retired to parts. Experimental firmware was reverted
+everywhere and never committed or published to OTA.
 
 ## Where correct flash artifacts come from - never trust a saved package
 
