@@ -237,6 +237,24 @@ def render():
             if cls != "foreign":
                 for vic, n in sorted(cls_victims[cls].items()):
                     out.append('sniffer_deauth_victim_frames{%s,class="%s",victim="%s"} %d' % (lbl, cls, esc(vic), n))
+        # reason-code histogram per victim - the mechanism discriminator.
+        # reason 4 = ap inactivity eviction; 7 = class-3 frame from a
+        # nonassociated sta (state-mismatch amplification loop); 2 = prev
+        # auth invalid; 3/8 = voluntary departure. fold bucket 23 = >=23.
+        for d in s.get("dea", []):
+            tgt = (d.get("t") or "").lower()
+            src = (d.get("s") or "").lower()
+            rcs = d.get("rc") or {}
+            if not tgt or not rcs:
+                continue
+            cls2 = "own_tx" if src in ownset else "own_rx" if tgt in ownset else "foreign"
+            if cls2 == "foreign":
+                continue
+            for rc_, cnt in rcs.items():
+                try:
+                    out.append('sniffer_deauth_victim_reason_frames{%s,class="%s",victim="%s",reason="%s"} %d' % (lbl, cls2, esc(tgt), esc(str(rc_)), int(cnt)))
+                except (TypeError, ValueError):
+                    pass
         for t in s.get("talk", []):
             tl = '%s,mac="%s",channel="%d"' % (lbl, esc(t.get("m", "")), t.get("ch", 0))
             out.append('sniffer_talker_airtime_us{%s} %d' % (tl, t.get("air", 0)))

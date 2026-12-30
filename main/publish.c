@@ -322,11 +322,29 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
         deauth_entry_t *t = &g_cap.deauths_attr[i];
         if (!t->used)
           continue;
-        n += snprintf(j + n, cap - n, "%s{\"t\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"s\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"n\":%lu}",
+        n += snprintf(j + n, cap - n, "%s{\"t\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"s\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"n\":%lu",
                       first ? "" : ",",
                       t->target[0], t->target[1], t->target[2], t->target[3], t->target[4], t->target[5],
                       t->source[0], t->source[1], t->source[2], t->source[3], t->source[4], t->source[5],
                       (unsigned long) t->count);
+        // sparse reason-code histogram - only buckets that fired. mechanism
+        // evidence: r4 = inactivity eviction, r7 = class-3 state-mismatch loop.
+        bool anyrc = false;
+        for (int r = 0; r < 24; r++)
+          if (t->rc[r])
+            anyrc = true;
+        if (anyrc) {
+          n += snprintf(j + n, cap - n, ",\"rc\":{");
+          bool firstrc = true;
+          for (int r = 0; r < 24; r++) {
+            if (!t->rc[r])
+              continue;
+            n += snprintf(j + n, cap - n, "%s\"%d\":%u", firstrc ? "" : ",", r, t->rc[r]);
+            firstrc = false;
+          }
+          n += snprintf(j + n, cap - n, "}");
+        }
+        n += snprintf(j + n, cap - n, "}");
         first = false;
       }
       n += snprintf(j + n, cap - n, "]");

@@ -315,7 +315,7 @@ static void track_talker(const uint8_t *mac, uint8_t rxch, int8_t rssi, uint32_t
 // deauth/disassoc attribution - victim-keyed table, source mac of latest seen.
 // victim is the diagnostic; a victim hammered across epochs is either being
 // evicted by its ap or attacked, and the source mac discriminates.
-static void track_deauth(const uint8_t *target, const uint8_t *source) {
+static void track_deauth(const uint8_t *target, const uint8_t *source, uint16_t reason) {
   if (!target)
     return;
   deauth_entry_t *e = NULL;
@@ -343,6 +343,7 @@ static void track_deauth(const uint8_t *target, const uint8_t *source) {
   if (source)
     memcpy(e->source, source, 6);
   e->count++;
+  e->rc[reason < 23 ? reason : 23]++;
 }
 
 // advertised channel for a transmitting bssid, if the beacon survey knows it.
@@ -524,7 +525,12 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     handle_probe_req(pkt, rxch, rssi);
   else if (subtype == 12 || subtype == 10) {  // deauth, disassoc - div counts these for a reason
     g_cap.deauths[rxch]++;
-    track_deauth(frame + 4, frame + 10);
+    // reason code sits at byte 24 of the fixed mgmt header (2 bytes le);
+    // short frames (corrupt/truncated) get bucketed as reason 0.
+    uint16_t reason = 0;
+    if (pkt->rx_ctrl.sig_len >= 26)
+      reason = frame[24] | (frame[25] << 8);
+    track_deauth(frame + 4, frame + 10, reason);
   }
 }
 

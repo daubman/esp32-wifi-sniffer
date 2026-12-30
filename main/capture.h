@@ -59,6 +59,12 @@ typedef struct {
   uint8_t target[6];
   uint8_t source[6];
   uint32_t count;
+  // reason-code histogram: slots 0..22 are the literal 802.11 reason code,
+  // slot 23 folds everything >= 23. the reason discriminates eviction
+  // mechanisms that frame counts cannot: 4 = ap inactivity timeout,
+  // 7 = class-3 frame from nonassociated sta (state-mismatch loop),
+  // 2 = previous auth no longer valid, 3/8 = voluntary departure.
+  uint16_t rc[24];
   bool used;
 } deauth_entry_t;
 
