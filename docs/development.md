@@ -16,7 +16,8 @@ cp secrets.h.template main/secrets.h   # fill in real values once
 # 2. edit, commit, push
 # 3. on the build machine: git pull && tools/deploy.sh
 #    deploy.sh refuses to build with template secrets, stamps the version,
-#    builds, and publishes firmware.bin + version.txt to the ota directory
+#    builds esp32s3 + esp32c5 in docker (pinned toolchain, see docs/ota.md),
+#    and publishes both per-architecture streams to the ota host
 # 4. healthy devices self-update within one ~30s cycle
 ```
 

@@ -7,3 +7,7 @@ dependencies.lock
 version.h
 __pycache__/
 c5smoke/main/secrets_c5.h
+sdkconfig.s3
+sdkconfig.c5
+build-s3
+build-c5

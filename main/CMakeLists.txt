@@ -1,6 +1,8 @@
-# c5 needs cjson/mqtt as managed components (removed from idf core in v6);
-# older targets carry them built-in and resolve everything implicitly.
-if(IDF_TARGET STREQUAL "esp32c5")
+# cjson/mqtt left idf core in v6 and are managed components there. key on the
+# idf version, not the target: the fleet toolchain is unified on v6 for BOTH
+# targets (s3 and c5), so both need the managed requires. a hypothetical v5
+# build still resolves them from core.
+if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
   set(target_reqs espressif__cjson espressif__mqtt)
 else()
   set(target_reqs)

@@ -100,6 +100,13 @@ def process_message(topic, payload):
                     counter_add((dev, "probe_total", 0), 1)
                     if pr.get("ok"):
                         counter_add((dev, "probe_ok", 0), 1)
+                for t in obj.get("tracked", []):
+                    mac = t.get("m", "")
+                    if not mac:
+                        continue
+                    counter_add((dev, "vict_frames", mac), t.get("f", 0))
+                    counter_add((dev, "vict_retries", mac), t.get("r", 0))
+                    counter_add((dev, "vict_airtime", mac), t.get("air", 0))
             elif suffix == "probes":
                 for t in obj.get("devs", []):
                     mac = t.get("m", "")
@@ -318,6 +325,12 @@ def render():
             out.append('sniffer_ssid_probe_total{%s} %d' % (dl, val))
         elif kind == "probe_ok":
             out.append('sniffer_ssid_probe_ok_total{%s} %d' % (dl, val))
+        elif kind == "vict_frames":
+            out.append('sniffer_tracked_data_frames_total{%s,mac="%s"} %d' % (dl, esc(key), val))
+        elif kind == "vict_retries":
+            out.append('sniffer_tracked_data_retries_total{%s,mac="%s"} %d' % (dl, esc(key), val))
+        elif kind == "vict_airtime":
+            out.append('sniffer_tracked_airtime_us_total{%s,mac="%s"} %d' % (dl, esc(key), val))
         elif kind.startswith("vict_"):
             kl = '%s,mac="%s",kind="%s"' % (dl, esc(key), kind[5:])
             out.append('sniffer_tracked_mgmt_frames_total{%s} %d' % (kl, val))

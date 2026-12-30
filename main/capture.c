@@ -285,12 +285,37 @@ static void handle_probe_req(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, in
 // (consistency across epochs is), so phy class maps to a representative
 // bitrate. the c5 is a 20mhz-only radio, which compresses the real rate
 // spread and makes the class approximation better, not worse.
+// phy class normalization across the idf v6 struct split. he-capable chips
+// (c5) typedef wifi_pkt_rxctrl_t to esp_wifi_rxctrl_t which carries
+// cur_bb_format (0=11b, 1=11g/a, 2=ht, 3=vht, 4-7=he variants, 11=vht-mu).
+// legacy chips (s3) keep the older struct where the format field is gone and
+// only sig_mode (0=non-ht, 1=ht, 3=vht) plus the rate encoding remain. the
+// cck rate encodings (0xb/0xf/0xa/0xe) are the esp hardware table values the
+// fleet's airtime math was validated against; non-ht frames outside that set
+// are ofdm. classes returned: 0=cck, 1=ofdm, 2=ht, 3=vht, 4=he-or-newer.
+static inline int phy_class(const wifi_pkt_rx_ctrl_t *rx) {
+#if CONFIG_SOC_WIFI_HE_SUPPORT
+  int f = rx->cur_bb_format;
+  if (f <= 3)
+    return f;
+  return 4;
+#else
+  if (rx->sig_mode == 1)
+    return 2;
+  if (rx->sig_mode == 3)
+    return 3;
+  if (rx->rate == 0x0b || rx->rate == 0x0f || rx->rate == 0x0a || rx->rate == 0x0e)
+    return 0;
+  return 1;
+#endif
+}
+
 static uint32_t estimate_airtime_us(const wifi_pkt_rx_ctrl_t *rx) {
   uint32_t len = rx->sig_len;
   if (len == 0)
     return 0;
   uint32_t bitrate_x10;  // 10x mbps to keep integer math
-  switch (rx->cur_bb_format) {
+  switch (phy_class(rx)) {
   case 0:  // 11b cck - rate field is the hw encoding, beacons/mgmt live here
     switch (rx->rate) {
     case 0x0b: bitrate_x10 = 10; break;    // 1 mbit
@@ -481,9 +506,8 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
 
   uint32_t airtime = estimate_airtime_us(&pkt->rx_ctrl);
   g_cap.airtime_us[rxch] += airtime;
-  // modernization mix: anything ht or newer (ht/vht/he variants all count) -
-  // cur_bb_format 2+ is everything after legacy ofdm/cck.
-  if (pkt->rx_ctrl.cur_bb_format >= 2)
+  // modernization mix: anything ht or newer (ht/vht/he variants all count).
+  if (phy_class(&pkt->rx_ctrl) >= 2)
     g_cap.ht_frames[rxch]++;
   // noise floor: only present on some s3 frames, ignore zero garbage
   if (pkt->rx_ctrl.noise_floor < 0 && pkt->rx_ctrl.noise_floor > -128) {
