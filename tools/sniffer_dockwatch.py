@@ -18,7 +18,7 @@ def capture(port, secs):
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     out = os.path.join(OUTDIR, f"dock-{ts}.log")
     try:
-        subprocess.run([sys.executable, CONSOLE, "--port", port, "--seconds", str(secs), "--out", out],
+        subprocess.run([sys.executable, CONSOLE, "--seconds", str(secs), "--out", out],
                        timeout=secs + 30, capture_output=True)
     except Exception as e:
         print(f"[dockwatch] capture error: {e}", flush=True)
