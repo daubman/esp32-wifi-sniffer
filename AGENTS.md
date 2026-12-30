@@ -209,6 +209,33 @@ of mistake is structurally impossible going forward.
    the comparison so only one variable changes, or treat the result as
    suggestive rather than convicting.
 
+## Fleet toolchain + ota architecture (unified 2026-12-30)
+
+- ONE pinned docker toolchain builds both architectures: `espressif/idf:v6.1.1`
+  (in `tools/deploy.sh` as IDF_IMAGE). v6 supports esp32s3 fully - maintaining
+  separate v5/v6 toolchains would be pure overhead. Toolchain bump procedure:
+  change the tag, run deploy.sh, fix what the compile catches.
+- `tools/deploy.sh` is the only publish path: builds esp32s3 then esp32c5
+  (separate sdkconfig.s3/sdkconfig.c5 and build-s3/build-c5 dirs), publishes
+  both per-architecture streams atomically-ish (binary lands before version
+  stamp) to the ota host at `/home/adaubman/wifi-sniffer-ota` on the Inspiron
+  (NOT /srv/sniffer-ota - that path is a decoy that does not exist).
+- OTA streams are per-architecture by construction in ota_update.c: s3 reads
+  version.txt/firmware.bin, c5 reads version-c5.txt/firmware-c5.bin. A board
+  consuming the wrong architecture image is a manual-reflash brick.
+- Feature parity is automatic because both targets compile one tree; target
+  differences are compile-time `#if` branches. The v6 rxctrl struct split is
+  absorbed by `phy_class()` in capture.c - he chips read cur_bb_format,
+  legacy chips derive the class from sig_mode+rate.
+- Migration verification: `sniffer_firmware_info` in victoriametrics shows
+  per-board fw version. After any publish, boards flip within a few minutes;
+  a board that does not flip has a problem. Capture regressions pass ota
+  validation silently (mqtt still publishes) - check per-board frame
+  counters, not just uptime. Rollback: copy the `*.good` snapshot in the ota
+  dir over the live filenames, or revert+rerun deploy.sh.
+- v6 migration bonus: noise_floor is populated in the v6 rxctrl struct on
+  both targets - the long-dead noise metric may carry real data now.
+
 ## Firmware rules - violations caused fleet outages
 
 1. **No large stack allocations in the uplink chain.** main task stack is now
