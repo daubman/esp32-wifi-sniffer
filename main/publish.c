@@ -327,6 +327,8 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
                       t->target[0], t->target[1], t->target[2], t->target[3], t->target[4], t->target[5],
                       t->source[0], t->source[1], t->source[2], t->source[3], t->source[4], t->source[5],
                       (unsigned long) t->count);
+        if (t->n_deauth || t->n_disassoc)
+          n += snprintf(j + n, cap - n, ",\"nd\":%lu,\"ns\":%lu", (unsigned long) t->n_deauth, (unsigned long) t->n_disassoc);
         // sparse reason-code histogram - only buckets that fired. mechanism
         // evidence: r4 = inactivity eviction, r7 = class-3 state-mismatch loop.
         bool anyrc = false;
@@ -345,6 +347,27 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
           n += snprintf(j + n, cap - n, "}");
         }
         n += snprintf(j + n, cap - n, "}");
+        first = false;
+      }
+      n += snprintf(j + n, cap - n, "]");
+    }
+  }
+  {
+    bool any = false;
+    for (int i = 0; i < MAX_CSA; i++)
+      if (g_cap.csas[i].used)
+        any = true;
+    if (any) {
+      n += snprintf(j + n, cap - n, ",\"csa\":[");
+      bool first = true;
+      for (int i = 0; i < MAX_CSA; i++) {
+        csa_entry_t *t = &g_cap.csas[i];
+        if (!t->used)
+          continue;
+        n += snprintf(j + n, cap - n, "%s{\"b\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"from\":%u,\"to\":%u,\"cnt\":%u,\"seen\":%lu}",
+                      first ? "" : ",",
+                      t->bssid[0], t->bssid[1], t->bssid[2], t->bssid[3], t->bssid[4], t->bssid[5],
+                      t->from_ch, t->to_ch, t->last_count, (unsigned long) t->seen);
         first = false;
       }
       n += snprintf(j + n, cap - n, "]");

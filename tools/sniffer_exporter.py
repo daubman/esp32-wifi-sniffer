@@ -255,6 +255,24 @@ def render():
                     out.append('sniffer_deauth_victim_reason_frames{%s,class="%s",victim="%s",reason="%s"} %d' % (lbl, cls2, esc(tgt), esc(str(rc_)), int(cnt)))
                 except (TypeError, ValueError):
                     pass
+            # deauth/disassoc split: forcible teardown (deauth) vs polite
+            # eviction (disassoc) discriminates state-mismatch loops from
+            # steering-style kicks.
+            for kind, key in (("deauth", "nd"), ("disassoc", "ns")):
+                v = d.get(key, 0)
+                if v:
+                    out.append('sniffer_deauth_victim_subtype_frames{%s,class="%s",victim="%s",kind="%s"} %d' % (lbl, cls2, esc(tgt), kind, int(v)))
+        # channel switch announcements - the radar/dfs evacuation detector.
+        # presence in an epoch is the signal; seen-count is the confidence.
+        # a dfs-channel csa followed by the ap landing on the target channel
+        # is a radar event chain visible end to end.
+        for ev in s.get("csa", []):
+            try:
+                lbl2 = '%s,bssid="%s",from_ch="%d",to_ch="%d"' % (lbl, esc(ev.get("b", "")), int(ev.get("from", 0)), int(ev.get("to", 0)))
+                out.append('sniffer_csa_beacons{%s} %d' % (lbl2, int(ev.get("seen", 0))))
+                out.append('sniffer_csa_countdown{%s} %d' % (lbl2, int(ev.get("cnt", 0))))
+            except (TypeError, ValueError):
+                pass
         for t in s.get("talk", []):
             tl = '%s,mac="%s",channel="%d"' % (lbl, esc(t.get("m", "")), t.get("ch", 0))
             out.append('sniffer_talker_airtime_us{%s} %d' % (tl, t.get("air", 0)))

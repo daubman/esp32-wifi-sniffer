@@ -119,6 +119,35 @@ static inline void sanitize_ssid(char *out, const uint8_t *in, int len) {
   out[len] = 0;
 }
 
+// csa events: keyed by bssid so a multi-ap evacuation night shows each ap's
+// own target channel. count countdown tracking lets a downstream consumer
+// distinguish an in-progress evacuation from a completed one.
+static void record_csa(const uint8_t *bssid, uint8_t from_ch, uint8_t to_ch, uint8_t count) {
+  csa_entry_t *e = NULL;
+  csa_entry_t *free_slot = NULL;
+  for (int i = 0; i < MAX_CSA; i++) {
+    csa_entry_t *t = &g_cap.csas[i];
+    if (t->used && memcmp(t->bssid, bssid, 6) == 0) {
+      e = t;
+      break;
+    }
+    if (!t->used && free_slot == NULL)
+      free_slot = t;
+  }
+  if (e == NULL) {
+    if (free_slot == NULL)
+      return;
+    e = free_slot;
+    memset(e, 0, sizeof(*e));
+    e->used = true;
+    memcpy(e->bssid, bssid, 6);
+  }
+  e->from_ch = from_ch;
+  e->to_ch = to_ch;
+  e->last_count = count;
+  e->seen++;
+}
+
 // beacon / probe-response: parse tagged params, track per bssid
 static void handle_beacon(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_t rssi) {
   const uint8_t *frame = pkt->payload;
@@ -178,6 +207,8 @@ static void handle_beacon(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_
       sanitize_ssid(e->ssid, ies + p + 2, l);
     if (id == 3 && l >= 1)
       e->ap_channel = ies[p + 2];
+    if (id == 37 && l >= 3)
+      record_csa(bssid, e->ap_channel ? e->ap_channel : rxch, ies[p + 3], ies[p + 4]);
     p += 2 + l;
   }
 
@@ -315,7 +346,7 @@ static void track_talker(const uint8_t *mac, uint8_t rxch, int8_t rssi, uint32_t
 // deauth/disassoc attribution - victim-keyed table, source mac of latest seen.
 // victim is the diagnostic; a victim hammered across epochs is either being
 // evicted by its ap or attacked, and the source mac discriminates.
-static void track_deauth(const uint8_t *target, const uint8_t *source, uint16_t reason) {
+static void track_deauth(const uint8_t *target, const uint8_t *source, uint16_t reason, uint8_t subtype) {
   if (!target)
     return;
   deauth_entry_t *e = NULL;
@@ -344,6 +375,10 @@ static void track_deauth(const uint8_t *target, const uint8_t *source, uint16_t 
     memcpy(e->source, source, 6);
   e->count++;
   e->rc[reason < 23 ? reason : 23]++;
+  if (subtype == 12)
+    e->n_deauth++;
+  else
+    e->n_disassoc++;
 }
 
 // advertised channel for a transmitting bssid, if the beacon survey knows it.
@@ -530,7 +565,7 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     uint16_t reason = 0;
     if (pkt->rx_ctrl.sig_len >= 26)
       reason = frame[24] | (frame[25] << 8);
-    track_deauth(frame + 4, frame + 10, reason);
+    track_deauth(frame + 4, frame + 10, reason, subtype);
   }
 }
 

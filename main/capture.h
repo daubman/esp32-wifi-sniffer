@@ -65,8 +65,26 @@ typedef struct {
   // 7 = class-3 frame from nonassociated sta (state-mismatch loop),
   // 2 = previous auth no longer valid, 3/8 = voluntary departure.
   uint16_t rc[24];
+  uint32_t n_deauth;    // subtype 12 - forcible state teardown
+  uint32_t n_disassoc;  // subtype 10 - polite eviction/departure. the split
+                        // discriminates steering-style kicks (disassoc) from
+                        // state-mismatch teardowns (deauth).
   bool used;
 } deauth_entry_t;
+
+// channel switch announcements - the radar/DFS eviction detector. when an ap
+// evacuates a dfs channel it beacons a csa element (ie 37) for the whole
+// countdown, so even thin dwell catches it. keyed by bssid; a burst of these
+// on a dfs channel IS the radar event, no inference needed.
+#define MAX_CSA 8
+typedef struct {
+  uint8_t bssid[6];
+  uint8_t from_ch;
+  uint8_t to_ch;
+  uint8_t last_count;  // csa countdown - 0 means switch imminent
+  uint32_t seen;       // csa-carrying beacons this epoch
+  bool used;
+} csa_entry_t;
 
 // tracked-macos: devices of interest always get per-epoch stats regardless of
 // airtime rank. the mac list is config (persists across epochs, set from the
@@ -115,6 +133,7 @@ typedef struct {
   talker_entry_t talkers[MAX_TALKERS];
   tracked_entry_t tracked[MAX_TRACKED];
   deauth_entry_t deauths_attr[MAX_DEAUTH];
+  csa_entry_t csas[MAX_CSA];
   beacon_entry_t beacons[MAX_BEACONS];
   probe_entry_t probes[MAX_PROBES];
 } capture_t;

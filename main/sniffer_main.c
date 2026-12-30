@@ -120,41 +120,120 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 
 // hop pattern. s3: sweep all 2.4ghz channels - overlap capture matters there.
 // c5: interleave the 1/6/11 primaries with one 5ghz channel per group, so the
-// iot band keeps 3/4 of dwell time while every locally-occupied 5ghz channel
-// is visited once per 8-second cycle (32 slots x 250ms). the 5ghz list is
-// compile-time seeded from survey data - beacons run every ~100ms so even a
-// single visit is a usable sample. scan-derived adaptive dwell is a future
-// iteration; the seed list covers everything heard in the first c5 survey.
+// iot band keeps 3/4 of dwell time. the 5ghz slot list is adaptive: rebuilt
+// every boot from the cross-epoch activity ema (hot channels earn extra
+// slots, one slot rotates the cold universe for discovery), falling back to
+// the survey seed list when the ema is cold.
 #if CONFIG_IDF_TARGET_ESP32C5
-static const uint8_t HOP_PATTERN[] = {
-  1, 6, 11, 36,
-  1, 6, 11, 48,
-  1, 6, 11, 52,
-  1, 6, 11, 100,
-  1, 6, 11, 132,
-  1, 6, 11, 149,
-  1, 6, 11, 157,
-  1, 6, 11, 161,
+// adaptive dwell: the 5ghz slot list is rebuilt every boot from the cross-epoch
+// activity ema instead of a compile-time seed. hot channels (mesh backhaul,
+// occupied neighbor spectrum) earn extra slots; cold channels share one
+// discovery slot that rotates through the whole band epoch by epoch, so
+// nothing stays invisible forever. ema lives in noinit - survives the
+// per-epoch esp_restart like everything else persistent.
+#define N5G 25
+static const uint8_t CH5_UNIVERSE[N5G] = {
+  36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116,
+  120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165,
 };
+// first-boot seed - everything heard in the first c5 survey. also the fallback
+// when ema is cold, so behavior never regresses below the static design.
+static const uint8_t CH5_SEED[] = {36, 48, 52, 100, 132, 149, 157, 161};
+static float __NOINIT_ATTR g_ch5_ema[N5G];      // frames/sec-of-dwell, smoothed
+static uint8_t __NOINIT_ATTR g_discovery_idx = 0;
+#define HOP_GROUPS 8  // 8 repetitions of (1,6,11,x) = 32 slots of 250ms
+
+// build the epoch's 5ghz slot list: 8 slots. top activity channels floor at
+// one slot each, spare slots go to the hottest, and one slot always rotates
+// through the cold universe for discovery. returns count written into out.
+static int build_ch5_slots(uint8_t out[HOP_GROUPS]) {
+  // rank universe indices by ema, simple insertion - n is tiny
+  uint8_t idx[N5G];
+  for (int i = 0; i < N5G; i++) idx[i] = i;
+  for (int i = 1; i < N5G; i++) {
+    uint8_t k = idx[i];
+    int j = i - 1;
+    while (j >= 0 && g_ch5_ema[idx[j]] < g_ch5_ema[k]) {
+      idx[j + 1] = idx[j];
+      j--;
+    }
+    idx[j + 1] = k;
+  }
+  bool any_activity = false;
+  for (int i = 0; i < N5G; i++)
+    if (g_ch5_ema[i] > 0.5f) any_activity = true;
+  if (!any_activity) {
+    // cold start: seed list verbatim, exactly the pre-adaptive behavior
+    for (int i = 0; i < HOP_GROUPS; i++)
+      out[i] = CH5_SEED[i % sizeof(CH5_SEED)];
+    return HOP_GROUPS;
+  }
+  // candidates: channels above the noise floor of measurement, capped so the
+  // discovery slot survives. ema 0.5 f/s at 250ms dwell = a frame most visits.
+  uint8_t cand[N5G];
+  int ncand = 0;
+  for (int i = 0; i < N5G && ncand < 6; i++) {
+    if (g_ch5_ema[idx[i]] > 0.5f)
+      cand[ncand++] = idx[i];
+  }
+  int pos = 0;
+  // floor: one slot per candidate
+  for (int i = 0; i < ncand && pos < HOP_GROUPS - 1; i++)
+    out[pos++] = CH5_UNIVERSE[cand[i]];
+  // spare slots to the hottest candidates in order
+  for (int i = 0; i < ncand && pos < HOP_GROUPS - 1; i++)
+    out[pos++] = CH5_UNIVERSE[cand[i]];
+  // final slot(s): discovery rotation through channels with no activity
+  while (pos < HOP_GROUPS) {
+    uint8_t di = g_discovery_idx % N5G;
+    g_discovery_idx++;
+    out[pos++] = CH5_UNIVERSE[di];
+  }
+  return HOP_GROUPS;
+}
+
+// epoch-end ema update: frames per second of dwell on each 5ghz channel this
+// epoch, folded into the ema. called before the epoch-ending esp_restart.
+static void adapt_ch5_update(void) {
+  for (int i = 0; i < N5G; i++) {
+    uint8_t ch = CH5_UNIVERSE[i];
+    uint32_t dwell = g_cap.dwell_ms[ch];
+    if (dwell == 0)
+      continue;
+    uint32_t frames = g_cap.mgmt[ch] + g_cap.data[ch] + g_cap.ctrl[ch] + g_cap.misc[ch];
+    float rate = (float) frames * 1000.0f / (float) dwell;
+    g_ch5_ema[i] = 0.7f * g_ch5_ema[i] + 0.3f * rate;
+  }
+}
+
+static uint8_t g_hop_ch5[HOP_GROUPS];
+#define HOP_PATTERN_LEN (4 * HOP_GROUPS)
 #else
 static const uint8_t HOP_PATTERN[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
-#endif
 #define HOP_PATTERN_LEN (sizeof(HOP_PATTERN) / sizeof(HOP_PATTERN[0]))
+#endif
 
 static void hop_task(void *arg) {
   int idx = 0;
   int cycles = 0;
   int fail5 = 0, fail24 = 0;
   while (1) {
-    uint8_t ch = HOP_PATTERN[idx];
+#if CONFIG_IDF_TARGET_ESP32C5
+    // 1,6,11,x repeating - x from the adaptive per-boot slot list
+    int slot = idx % HOP_PATTERN_LEN;
+    int pos = slot % 4;
+    uint8_t ch = pos == 0 ? 1 : pos == 1 ? 6 : pos == 2 ? 11 : g_hop_ch5[(slot / 4) % HOP_GROUPS];
+#else
+    uint8_t ch = HOP_PATTERN[idx % HOP_PATTERN_LEN];
+#endif
     esp_err_t rc = esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
     if (rc != ESP_OK) {
       if (ch > 14) fail5++; else fail24++;
     }
     vTaskDelay(1);  // let the switch land before counting dwell - marauder does this
     g_cap.dwell_ms[ch] += HOP_MS;
-    idx = (idx + 1) % HOP_PATTERN_LEN;
-    if (idx == 0) {
+    idx = idx + 1;
+    if (idx % HOP_PATTERN_LEN == 0) {
       cycles++;
       if (cycles % 5 == 0 && (fail5 || fail24))
         ESP_LOGW(TAG, "hop: set_channel fails 24g=%d 5g=%d in %d cycles", fail24, fail5, cycles);
@@ -405,6 +484,11 @@ void app_main(void) {
     g_cap_flush_pending = false;
     g_cap_remaining_ms = 0;
     g_cap_done_hash = 0;
+#if CONFIG_IDF_TARGET_ESP32C5
+    for (int i = 0; i < N5G; i++)
+      g_ch5_ema[i] = 0.0f;
+    g_discovery_idx = 0;
+#endif
     g_persist_magic = PERSIST_MAGIC;
   }
   g_boot_count++;
@@ -696,6 +780,9 @@ void app_main(void) {
   } else {
     capture_reset_epoch();
     promiscuous_on();
+#if CONFIG_IDF_TARGET_ESP32C5
+    build_ch5_slots(g_hop_ch5);
+#endif
     xTaskCreate(hop_task, "hop", 2048, NULL, 5, &hopper);
     uint32_t backoff_ms = 0;
     if (g_conn_fails > 0) {
@@ -823,5 +910,8 @@ void app_main(void) {
   }
   ESP_LOGI(TAG, "epoch %lu complete, rebooting for pristine uplink", (unsigned long) g_epoch_seq);
   vTaskDelay(pdMS_TO_TICKS(100));
+#if CONFIG_IDF_TARGET_ESP32C5
+  adapt_ch5_update();
+#endif
   esp_restart();
 }
