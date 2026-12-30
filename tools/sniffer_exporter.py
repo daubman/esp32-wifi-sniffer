@@ -23,6 +23,20 @@ lock = threading.Lock()
 
 CAPTURE_DIR = os.environ.get("CAPTURE_DIR", "/data/captures")
 
+# cumulative counters: the firmware publishes per-epoch gauges that reset every
+# epoch (on c5 hardware every ~47s). time-series queries against resetting
+# gauges lose every epoch the scrape interval skips and make rate() unusable,
+# so the exporter accumulates them into monotonic counters here. counters
+# restart at zero when the exporter restarts, which promql rate()/increase()
+# tolerate natively. epoch-seq dedup keeps a redelivered stats payload from
+# double counting.
+counters = {}
+last_stats_seq = {}
+
+def counter_add(key, delta):
+    if delta and delta > 0:
+        counters[key] = counters.get(key, 0) + delta
+
 # own-network ssids, for deauth own/foreign separation. a deauth frame carries
 # no ssid - separation is by bssid/mac. the own-bssid set is built dynamically
 # from the fleet's own beacon surveys: every bssid observed broadcasting one of
@@ -67,6 +81,32 @@ def process_message(topic, payload):
             state.setdefault(dev, {})[suffix] = obj
             if suffix == "stats":
                 arrival[dev] = time.time()
+                seq = obj.get("seq", 0)
+                if seq and seq == last_stats_seq.get(dev):
+                    return  # replay duplicate - already counted this epoch
+                if seq:
+                    last_stats_seq[dev] = seq
+                for ch in obj.get("ch", []):
+                    c = ch.get("c", 0)
+                    counter_add((dev, "ch_mgmt", c), ch.get("m", 0))
+                    counter_add((dev, "ch_data", c), ch.get("d", 0))
+                    counter_add((dev, "ch_ctrl", c), ch.get("x", 0))
+                    counter_add((dev, "ch_misc", c), ch.get("e", 0))
+                    counter_add((dev, "ch_retries", c), ch.get("r", 0))
+                    counter_add((dev, "ch_deauths", c), ch.get("de", 0))
+                    counter_add((dev, "ch_airtime", c), ch.get("air", 0))
+                pr = obj.get("pr")
+                if pr:
+                    counter_add((dev, "probe_total", 0), 1)
+                    if pr.get("ok"):
+                        counter_add((dev, "probe_ok", 0), 1)
+            elif suffix == "probes":
+                for t in obj.get("devs", []):
+                    mac = t.get("m", "")
+                    if not mac:
+                        continue
+                    for kind, key in (("probe_wild", "pw"), ("probe_dir", "pd"), ("auth", "au"), ("assoc", "as"), ("deauth_tx", "dt"), ("deauth_rx", "dr"), ("other", "mo")):
+                        counter_add((dev, "vict_" + kind, mac), t.get(key, 0))
     except Exception:
         pass
 
@@ -212,6 +252,29 @@ def render():
         p = topics.get("probes")
         if p:
             out.append('sniffer_probe_devices{%s} %d' % (lbl, p.get("n", 0)))
+    # cumulative counters - monotonic series suitable for rate()/increase() at
+    # any scrape interval. the per-epoch gauges above remain for instantaneous
+    # state; these are for trends, totals, and alerting.
+    for (dev, kind, key), val in sorted(counters.items()):
+        dl = 'device="%s"' % esc(dev)
+        if kind.startswith("ch_"):
+            cl = '%s,channel="%d"' % (dl, key)
+            if kind == "ch_airtime":
+                out.append('sniffer_channel_airtime_us_total{%s} %d' % (cl, val))
+            elif kind == "ch_retries":
+                out.append('sniffer_channel_retries_total{%s} %d' % (cl, val))
+            elif kind == "ch_deauths":
+                out.append('sniffer_channel_deauths_total{%s} %d' % (cl, val))
+            else:
+                tmap = {"ch_mgmt": "mgmt", "ch_data": "data", "ch_ctrl": "ctrl", "ch_misc": "misc"}
+                out.append('sniffer_channel_frames_total{%s,type="%s"} %d' % (cl, tmap.get(kind, kind), val))
+        elif kind == "probe_total":
+            out.append('sniffer_ssid_probe_total{%s} %d' % (dl, val))
+        elif kind == "probe_ok":
+            out.append('sniffer_ssid_probe_ok_total{%s} %d' % (dl, val))
+        elif kind.startswith("vict_"):
+            kl = '%s,mac="%s",kind="%s"' % (dl, esc(key), kind[5:])
+            out.append('sniffer_tracked_mgmt_frames_total{%s} %d' % (kl, val))
     return "\n".join(out) + "\n"
 
 def safe_name(s):
