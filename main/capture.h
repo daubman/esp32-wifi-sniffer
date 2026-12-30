@@ -7,7 +7,10 @@
 // capture pipeline - pure C, framework-independent frame parsing and aggregation.
 // written in the wifi driver task context; publish.c reads after the sniff window.
 
-#define MAX_CHANNEL 13
+// channel indexing covers both bands: 1-14 are 2.4ghz, 32+ are 5ghz. the
+// arrays are indexed by raw channel number - sparse but constant-time in the
+// driver-task callback, and the memory cost (~10KB) is noise even on the s3.
+#define MAX_CHANNEL 177
 #define MAX_BEACONS 48
 #define MAX_PROBES 64
 #define MAX_TALKERS 16

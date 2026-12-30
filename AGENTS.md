@@ -343,3 +343,53 @@ Toolchain: ESP-IDF v6.1.1 minimum sane target (v5.5+ required for production C5)
 Verified capabilities (c5smoke/ test firmware, in repo): dual-band scan (35 5GHz networks heard), 5GHz STA assoc on DFS ch100 in <2s incl DHCP, 5GHz promiscuous capture nonzero, dual-band via esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO) AFTER esp_wifi_start (before start it returns ESP_ERR_WIFI_NOT_STARTED and silently leaves you 2.4-only-ish).
 
 THE C5 POWER-SAVE TRAP: with default modem sleep, association succeeds (full 11ax HE negotiation, state reaches run) then exactly 10s of silence and reason 204 beacon-timeout teardown, on both bands and both SSIDs. WIFI_PS_NONE fixes everything - the 10s is the AP's 11ax max-idle/TWT interaction with a sleeping station. Fleet firmware MUST set PS_NONE before connecting. Corollary fleet-intelligence: every normal IoT client DOES sleep, so if max-idle/TWT interop is marginal on Omada 6.4 APs, marginal clients network-wide are being silently evicted on this timer - this may be part of the deauth churn story.
+
+## ESP32-C5 epoch inversion - the architecture that works (2026-12-29)
+
+THE central c5 porting fact, measured across five firmware builds: **sta
+connects after a promiscuous hopping window are a coin flip (~40%) no matter
+how the driver is reset.** scan-first helps sometimes, stop/start does not
+cure it, full deinit/init does not cure it. association completes (state run,
+he negotiation fine) then the data path is silent: no beacons, no dhcp, reason
+204 in 10s. meanwhile the smoke test proved connects before any promiscuous
+work are 100% reliable on both bands including wpa3-transition ssids. do not
+debug this further - architect around it.
+
+The production architecture therefore inverts the s3 epoch:
+
+    boot -> uplink on pristine radio -> sniff window -> esp_restart()
+
+- every connect happens before promiscuous mode ever runs. measured result:
+  4/4 epochs clean, probe+connect+publish every time, connfails=0.
+- sniff payloads cannot publish in the boot that gathers them. they serialize
+  into a ~36kb noinit dram store (publish.c) at epoch end; the next boot
+  replays them over its pristine uplink and invalidates the store.
+- capture state, boot counter, epoch seq, connfail counters: all must persist
+  across the per-epoch reboot. RTC_DATA_ATTR DOES NOT SURVIVE esp_restart on
+  c5 (measured: boot counter resets every epoch) while noinit dram does.
+  use __NOINIT_ATTR for everything persistent. this cost a debugging cycle.
+- ota rollback gets stronger for free: unvalidated firmware that cannot
+  complete one full epoch reverts at its first epoch-end reboot. validation
+  happens after exactly one full epoch with a successful publish - the
+  2-publish rule from the s3 era is impossible when every epoch is one boot.
+- capture-mode frame flush is the one place the coin-flip connect remains:
+  frames are 28.8kb of plain ram, too big to persist beside the store. it
+  retries the inline flush 3x; captures are interactive so this is acceptable.
+- transport failover is real: no ssid here has client isolation, so when the
+  primary fails but the secondary probe succeeded, telemetry rides the
+  secondary.
+
+5ghz production capture CONFIRMED in fleet metrics 2026-12-29: 8 distinct
+5ghz channels (36/48/52/100/132/149/157/161) carrying mgmt+data frames,
+including dfs ch52. mesh-backhaul visibility is real.
+
+secondary-probe note: the C1EveryDay probe keeps landing on ch6 (2.4ghz)
+even though the ssid is dual-band and the smoke test proved 5ghz assoc works.
+the driver/ap prefers 2.4 when both are loud. the canary data is still valid
+(assoc latency+success per ssid) but band-specific probing would need bssid
+pinning if ever required.
+
+known loose end: minheap dipped to ~5kb in early boots (36kb static store +
+scan results + publish mallocs transiently overlap). it survives, but if
+random crashes appear, suspect memory before anything else and shrink
+STORE_BLOB_CAP or the beacons malloc.

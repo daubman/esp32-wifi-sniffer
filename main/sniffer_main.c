@@ -11,6 +11,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_attr.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_netif.h"
@@ -28,6 +29,10 @@
 #include "secrets.h"
 
 void publish_mqtt_init(void);
+void publish_record_begin(void);
+void publish_record_end(uint32_t epoch_seq);
+bool publish_store_valid(void);
+int publish_store_replay(void);
 void publish_mqtt_stop(void);
 bool publish_mqtt_ready(void);
 int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails);
@@ -38,6 +43,7 @@ int publish_probes(void);
 int publish_capture(const char *capid, const cap_frame_t *frames, int n);
 void publish_set_name_from_mac(const uint8_t mac[6]);
 void publish_set_ip(uint32_t ipaddr);
+void publish_set_probe(bool ok, uint32_t ms, int8_t rssi, uint8_t ch);
 bool ota_check_and_update(void);
 
 static const char *TAG = "sniffer";
@@ -50,17 +56,23 @@ static const char *TAG = "sniffer";
 static EventGroupHandle_t g_events;
 #define GOT_IP_BIT BIT0
 
-static uint32_t RTC_DATA_ATTR g_boot_count = 0;
-static uint32_t RTC_DATA_ATTR g_uplink_fails = 0;
+// noinit dram is random garbage on first power-up, so every persistent
+// variable needs a validity sentinel: garbage cap_pending would wedge the
+// board in a phantom capture, garbage connfails inflates sniff backoff
+// forever. when the magic is wrong everything persistent resets to zero.
+#define PERSIST_MAGIC 0xC5DA7E01u
+static uint32_t __NOINIT_ATTR g_persist_magic = 0;
+static uint32_t __NOINIT_ATTR g_boot_count = 0;
+static uint32_t __NOINIT_ATTR g_uplink_fails = 0;
 // consecutive connect failures (no ip). drives uplink backoff: rapid re-auth
 // churn after abrupt disconnects is what keeps ap-side stale state fresh -
 // the ap can only age it out if we stop prodding.
-static uint32_t RTC_DATA_ATTR g_conn_fails = 0;
+static uint32_t __NOINIT_ATTR g_conn_fails = 0;
 // consecutive boots that never reached a publish - crash/hang loop detector.
 // while firmware is unvalidated, hitting the limit reboots into rollback.
-static uint32_t RTC_DATA_ATTR g_boots_no_publish = 0;
+static uint32_t __NOINIT_ATTR g_boots_no_publish = 0;
 static esp_reset_reason_t g_reset_reason;
-static uint32_t RTC_DATA_ATTR g_epoch_seq = 0;
+static uint32_t __NOINIT_ATTR g_epoch_seq = 0;
 
 // boot-relative uptime in seconds. the esp32-s3 systimer freewheels across
 // software resets (panic, esp_restart, en-pin), so tick-derived "uptime" is
@@ -106,15 +118,47 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
   }
 }
 
+// hop pattern. s3: sweep all 2.4ghz channels - overlap capture matters there.
+// c5: interleave the 1/6/11 primaries with one 5ghz channel per group, so the
+// iot band keeps 3/4 of dwell time while every locally-occupied 5ghz channel
+// is visited once per 8-second cycle (32 slots x 250ms). the 5ghz list is
+// compile-time seeded from survey data - beacons run every ~100ms so even a
+// single visit is a usable sample. scan-derived adaptive dwell is a future
+// iteration; the seed list covers everything heard in the first c5 survey.
+#if CONFIG_IDF_TARGET_ESP32C5
+static const uint8_t HOP_PATTERN[] = {
+  1, 6, 11, 36,
+  1, 6, 11, 48,
+  1, 6, 11, 52,
+  1, 6, 11, 100,
+  1, 6, 11, 132,
+  1, 6, 11, 149,
+  1, 6, 11, 157,
+  1, 6, 11, 161,
+};
+#else
+static const uint8_t HOP_PATTERN[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+#endif
+#define HOP_PATTERN_LEN (sizeof(HOP_PATTERN) / sizeof(HOP_PATTERN[0]))
+
 static void hop_task(void *arg) {
-  uint8_t ch = 1;
+  int idx = 0;
+  int cycles = 0;
+  int fail5 = 0, fail24 = 0;
   while (1) {
-    esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    uint8_t ch = HOP_PATTERN[idx];
+    esp_err_t rc = esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    if (rc != ESP_OK) {
+      if (ch > 14) fail5++; else fail24++;
+    }
     vTaskDelay(1);  // let the switch land before counting dwell - marauder does this
     g_cap.dwell_ms[ch] += HOP_MS;
-    ch++;
-    if (ch > MAX_CHANNEL)
-      ch = 1;
+    idx = (idx + 1) % HOP_PATTERN_LEN;
+    if (idx == 0) {
+      cycles++;
+      if (cycles % 5 == 0 && (fail5 || fail24))
+        ESP_LOGW(TAG, "hop: set_channel fails 24g=%d 5g=%d in %d cycles", fail24, fail5, cycles);
+    }
     vTaskDelay(pdMS_TO_TICKS(HOP_MS));
   }
 }
@@ -127,6 +171,60 @@ static void promiscuous_on(void) {
   esp_wifi_set_promiscuous(true);
 }
 
+// secondary-ssid probe. once per epoch, before the primary uplink connect,
+// associate+dhcp against the secondary network purely as a client-experience
+// measurement: latency, success, band, channel, rssi. this is the canary for
+// the wedge/auth-death diseases - per-ssid association health as a time
+// series, on the network the sniffer does not depend on for transport.
+// cost is ~2s when healthy, capped at 8s when the probe network is unwell.
+#ifdef WIFI_C1_SSID
+static bool g_probe_ok = false;
+static uint32_t g_probe_ms = 0;
+static int8_t g_probe_rssi = 0;
+static uint8_t g_probe_ch = 0;
+static int g_probe_reason = 0;
+
+static void probe_secondary_ssid(void) {
+  g_probe_ok = false;
+  g_probe_reason = 0;
+  wifi_config_t wc = {0};
+  strlcpy((char *) wc.sta.ssid, WIFI_C1_SSID, sizeof(wc.sta.ssid));
+  strlcpy((char *) wc.sta.password, WIFI_C1_PASSWORD, sizeof(wc.sta.password));
+  wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+  esp_wifi_set_config(WIFI_IF_STA, &wc);
+  xEventGroupClearBits(g_events, GOT_IP_BIT);
+  int64_t t0 = esp_timer_get_time();
+  esp_err_t rc = esp_wifi_connect();
+  if (rc != ESP_OK) {
+    g_probe_ms = 0;
+    g_probe_reason = -1;
+    ESP_LOGW(TAG, "probe: connect rc=%s", esp_err_to_name(rc));
+    return;
+  }
+  uint32_t waited = 0;
+  while (waited < 8000) {
+    if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(200)) & GOT_IP_BIT) {
+      g_probe_ok = true;
+      break;
+    }
+    waited += 200;
+  }
+  g_probe_ms = (uint32_t) ((esp_timer_get_time() - t0) / 1000);
+  if (g_probe_ok) {
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+      g_probe_rssi = (int8_t) ap.rssi;
+      g_probe_ch = (uint8_t) ap.primary;
+    }
+  }
+  esp_wifi_disconnect();
+  vTaskDelay(pdMS_TO_TICKS(300));  // let the deauth land before reconfiguring
+  xEventGroupClearBits(g_events, GOT_IP_BIT);
+  ESP_LOGI(TAG, "probe %s: %s %lums ch%d rssi%d", WIFI_C1_SSID,
+           g_probe_ok ? "ok" : "FAIL", (unsigned long) g_probe_ms, g_probe_ch, g_probe_rssi);
+}
+#endif
+
 #ifdef OTA_HOST
 // pull tracked.json from the ota host once per uplink. format:
 // {"global": ["aa:bb:.."], "devices": {"sniffer-xxxxxx": ["cc:dd:.."]}}
@@ -135,13 +233,16 @@ static void promiscuous_on(void) {
 // capture tasking state, filled by tracked_fetch_update when config changes
 #define CAP_ID_LEN 24
 static char g_cap_id[CAP_ID_LEN];
-static uint8_t g_cap_macs[MAX_TRACKED][6];
-static int g_cap_macs_n = 0;
-static uint8_t g_cap_channel = 0;
-static uint32_t g_cap_minutes = 0;
-static bool g_cap_pending = false;
-static bool g_cap_flush_pending = false;  // capture completed - report even if zero frames
-static uint32_t RTC_DATA_ATTR g_cap_done_hash = 0;
+// capture state is rtc-persistent: epochs end in esp_restart now, and a capture
+// spanning multiple segments spans multiple boots.
+static uint8_t __NOINIT_ATTR g_cap_macs[MAX_TRACKED][6];
+static int __NOINIT_ATTR g_cap_macs_n = 0;
+static uint8_t __NOINIT_ATTR g_cap_channel = 0;
+static uint32_t __NOINIT_ATTR g_cap_minutes = 0;
+static bool __NOINIT_ATTR g_cap_pending = false;
+static bool __NOINIT_ATTR g_cap_flush_pending = false;  // capture completed - report even if zero frames
+static uint32_t __NOINIT_ATTR g_cap_done_hash = 0;
+static uint32_t __NOINIT_ATTR g_cap_remaining_ms = 0;
 
 
 static uint32_t cap_id_hash(const char *s) {
@@ -282,9 +383,8 @@ static void tracked_fetch_update(void) {
 }
 #endif
 
-static uint32_t cap_remaining_ms = 0;
 void cap_remaining_reset(void) {
-  cap_remaining_ms = 0;
+  g_cap_remaining_ms = 0;
 }
 
 // stay-connected mode: commanded via push. while active the device skips its
@@ -295,16 +395,26 @@ static uint32_t g_stay_until_s = 0;             // absolute uptime-seconds deadl
 
 void app_main(void) {
   g_boot_t0_us = esp_timer_get_time();
+  if (g_persist_magic != PERSIST_MAGIC) {
+    g_boot_count = 0;
+    g_uplink_fails = 0;
+    g_conn_fails = 0;
+    g_boots_no_publish = 0;
+    g_epoch_seq = 0;
+    g_cap_pending = false;
+    g_cap_flush_pending = false;
+    g_cap_remaining_ms = 0;
+    g_cap_done_hash = 0;
+    g_persist_magic = PERSIST_MAGIC;
+  }
   g_boot_count++;
   g_boots_no_publish++;
   g_reset_reason = esp_reset_reason();
-  if (g_boots_no_publish >= 5) {
-    // five boots without a publish means crash-looping before uplink. rebooting
-    // now (rather than after another doomed sniff window) minimizes time to
-    // rollback - unvalidated firmware reverts to the last working slot.
-    blackbox_flush();
-    esp_restart();
-  }
+  // note: the old "5 boots without publish -> early reboot" guard is gone. it
+  // existed to fast-path rollback for crash-looping firmware, but epochs end
+  // in esp_restart now, so unvalidated firmware rolls back at the first
+  // epoch-end reboot anyway, and for validated firmware the guard only ever
+  // produced a boot loop that never attempted an uplink again.
   esp_err_t r = nvs_flash_init();
   if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) {
     nvs_flash_erase();
@@ -331,46 +441,261 @@ void app_main(void) {
     esp_wifi_get_mac(WIFI_IF_STA, mac);
     publish_set_name_from_mac(mac);
   }
-  ESP_LOGI(TAG, "boot %lu rr=%d: sniff %dms uplink-max %dms hop %dms",
-           (unsigned long) g_boot_count, (int) g_reset_reason, SNIFF_MS, UPLINK_MAX_MS, HOP_MS);
+  ESP_LOGI(TAG, "boot %lu rr=%d: sniff %dms uplink-max %dms hop %dms store=%s",
+           (unsigned long) g_boot_count, (int) g_reset_reason, SNIFF_MS, UPLINK_MAX_MS, HOP_MS,
+           publish_store_valid() ? "valid" : "empty");
 
-  TaskHandle_t hopper = NULL;
+  esp_wifi_start();
+  // band mode must be asserted after every start - AUTO enables the 5ghz half
+  // of the hop pattern on c5 and is a harmless no-op on single-band chips.
+  // ps_none is mandatory on c5: default modem sleep against omada 11ax aps
+  // dies in exactly 10s with beacon-timeout (max-idle/twt interop), proven by
+  // the smoke test. harmless on the s3 fleet.
+  esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+  esp_wifi_set_ps(WIFI_PS_NONE);
 
-  while (1) {
-    // ---- sniff window: driver up, NOT associated, free hopping ----
-    g_epoch_seq++;
-    esp_wifi_start();
-    capture_reset_epoch();
-    promiscuous_on();
-    if (g_cap_pending) {
-      // capture shift: fixed channel, frame log for target macs. segment length
-      // balances continuous listening against buffer size and uplink latency -
-      // flush segments of up to 4 minutes until the tasked duration expires.
-      if (cap_remaining_ms == 0)
-        cap_remaining_ms = g_cap_minutes * 60000UL;
-      uint32_t seg = cap_remaining_ms < 240000UL ? cap_remaining_ms : 240000UL;
-      ESP_LOGI(TAG, "capture segment: %lums on ch%d (remaining %lums)", (unsigned long) seg, g_cap_channel, (unsigned long) cap_remaining_ms);
-      capture_mode_begin((const uint8_t (*)[6]) g_cap_macs, g_cap_macs_n, g_cap_channel);
-      uint32_t waited = 0;
-      while (waited < seg) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        waited += 1000;
-        if (capture_frame_count() >= CAP_MAX_FRAMES - 20) {
-          ESP_LOGW(TAG, "capture buffer near full, flushing early");
-          break;
+  // ================= PHASE 1: uplink window on the pristine radio =================
+  // c5 porting fact, measured on the desk soak: sta connects after a
+  // promiscuous hopping window are a coin flip regardless of driver reset
+  // strategy (scan-first, stop/start, full deinit/init all failed to cure it),
+  // while connects before any promiscuous work are fast and reliable - the
+  // smoke test passed every association on both bands. so the epoch inverts
+  // versus the s3 fleet: connect+publish FIRST, sniff SECOND, and the epoch
+  // ends in esp_restart so every uplink runs on a pristine radio. sniff data
+  // is recorded into noinit memory at epoch end and replayed at the next
+  // boot's uplink (see publish.c).
+  g_epoch_seq++;
+  bool published_ok = false;
+  bool got_ip = false;
+  {
+    int64_t scan_t0 = esp_timer_get_time();
+    wifi_scan_config_t sc = {
+      .ssid = NULL, .bssid = NULL, .channel = 0,
+      .show_hidden = false, .scan_type = WIFI_SCAN_TYPE_PASSIVE,
+    };
+    esp_wifi_scan_start(&sc, true);
+    ESP_LOGI(TAG, "uplink scan done in %lums", (unsigned long) ((esp_timer_get_time() - scan_t0) / 1000));
+  }
+#ifdef WIFI_C1_SSID
+  probe_secondary_ssid();
+  publish_set_probe(g_probe_ok, g_probe_ms, g_probe_rssi, g_probe_ch);
+#endif
+  {
+    wifi_config_t wc = {0};
+    strlcpy((char *) wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
+    strlcpy((char *) wc.sta.password, WIFI_PASSWORD, sizeof(wc.sta.password));
+    wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    esp_wifi_set_config(WIFI_IF_STA, &wc);
+    xEventGroupClearBits(g_events, GOT_IP_BIT);
+    esp_err_t crc = esp_wifi_connect();
+    if (crc != ESP_OK)
+      ESP_LOGW(TAG, "esp_wifi_connect rc=%s", esp_err_to_name(crc));
+
+    uint32_t waited = 0;
+    bool retried = false;
+    while (waited < UPLINK_MAX_MS) {
+      if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & GOT_IP_BIT) {
+        got_ip = true;
+        break;
+      }
+      waited += 500;
+      if (!retried && waited >= 6000) {
+        retried = true;
+        ESP_LOGW(TAG, "no ip after 6s, retrying connect");
+        crc = esp_wifi_connect();
+        if (crc != ESP_OK)
+          ESP_LOGW(TAG, "retry esp_wifi_connect rc=%s", esp_err_to_name(crc));
+      }
+    }
+  }
+#ifdef WIFI_C1_SSID
+  // transport failover: no ssid in this network has client isolation, so the
+  // secondary carries telemetry whenever the primary cannot. only attempted
+  // when the probe proved the secondary is associable at all.
+  if (!got_ip && g_probe_ok) {
+    ESP_LOGW(TAG, "primary ssid failed, falling back to %s for transport", WIFI_C1_SSID);
+    wifi_config_t wc = {0};
+    strlcpy((char *) wc.sta.ssid, WIFI_C1_SSID, sizeof(wc.sta.ssid));
+    strlcpy((char *) wc.sta.password, WIFI_C1_PASSWORD, sizeof(wc.sta.password));
+    wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    esp_wifi_set_config(WIFI_IF_STA, &wc);
+    xEventGroupClearBits(g_events, GOT_IP_BIT);
+    esp_wifi_connect();
+    uint32_t waited = 0;
+    while (waited < 12000) {
+      if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & GOT_IP_BIT) {
+        got_ip = true;
+        break;
+      }
+      waited += 500;
+    }
+  }
+#endif
+
+  if (got_ip) {
+    {
+      wifi_ap_record_t ap;
+      if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        blackbox_event(BB_EV_CONNOK, 0, (int8_t) ap.rssi, (uint8_t) ap.primary);
+        ESP_LOGI(TAG, "got ip via %02x:%02x:%02x:%02x:%02x:%02x ch%d rssi%d",
+                 ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                 ap.primary, ap.rssi);
+      } else {
+        blackbox_event(BB_EV_CONNOK, 0, 0, 0);
+      }
+    }
+    httpd_start_if_needed();
+    httpd_set_status(g_epoch_seq, g_conn_fails, g_uplink_fails);
+    if (g_conn_fails)
+      ESP_LOGI(TAG, "connect recovered after %lu failures", (unsigned long) g_conn_fails);
+    g_conn_fails = 0;
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+#ifdef NTP_HOST
+    esp_sntp_setservername(0, NTP_HOST);
+#else
+    esp_sntp_setservername(0, "pool.ntp.org");
+#endif
+    esp_sntp_init();
+    publish_mqtt_init();
+    uint32_t mw = 0;
+    while (mw < 5000 && !publish_mqtt_ready()) {
+      vTaskDelay(pdMS_TO_TICKS(200));
+      mw += 200;
+    }
+    if (publish_mqtt_ready()) {
+      vTaskDelay(pdMS_TO_TICKS(PUBLISH_SETTLE_MS / 4));
+      // consume pushed commands now that mqtt delivery has had its settle time
+      {
+        uint32_t mins = 0;
+        if (cmd_take_capture(g_cap_id, sizeof(g_cap_id), g_cap_macs, &g_cap_macs_n, &g_cap_channel, &g_cap_minutes)) {
+          g_cap_pending = true;
+          cap_remaining_reset();
+          ESP_LOGI(TAG, "capture tasked via push: id=%s ch%d", g_cap_id, g_cap_channel);
+        }
+        if (cmd_take_config_refresh())
+          config_invalidate_fp();
+        if (cmd_take_stay(&mins))
+          g_stay_request_s = mins * 60;
+        if (cmd_take_cancel()) {
+          g_cap_pending = false;
+          g_stay_request_s = 0;
+          g_stay_until_s = 0;
+          ESP_LOGI(TAG, "cancel consumed: capture+stay cleared");
         }
       }
-      // segment over: stop diverting frames even if the buffer is empty, so a
-      // zero-frame capture never leaves the rx path permanently hijacked.
-      capture_mode_stop();
-      cap_remaining_ms -= waited < cap_remaining_ms ? waited : cap_remaining_ms;
-      if (cap_remaining_ms == 0) {
-        g_cap_done_hash = cap_id_hash(g_cap_id);
-        g_cap_pending = false;
-        g_cap_flush_pending = true;
-        ESP_LOGI(TAG, "capture %s complete, id marked done", g_cap_id);
+      // the store holds last epoch's sniff data - replay it over the live
+      // session. invalidated after replay so stale data never double-publishes.
+      publish_store_replay();
+      ESP_LOGI(TAG, "published epoch");
+      blackbox_event(BB_EV_PUBOK, 0, 0, 0);
+      published_ok = true;
+      g_uplink_fails = 0;
+      g_boots_no_publish = 0;
+      vTaskDelay(pdMS_TO_TICKS(800));  // tcp flush margin
+#ifdef OTA_HOST
+      // ota check runs FIRST among the optional work: if anything later wedges
+      // the device, the rescue path has already had its chance to update.
+      // the reboot it triggers is the same esp_restart the epoch ends with
+      // anyway, so an ota epoch simply skips its sniff window.
+      bool updated = ota_check_and_update();
+      tracked_fetch_update();
+      if (updated) {
+        blackbox_flush();
+        publish_mqtt_stop();
+        esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(700));  // let the deauth reach the ap before the radio dies
+        esp_restart();
       }
+#endif
     } else {
+      ESP_LOGW(TAG, "mqtt never ready, skipping publish");
+      blackbox_event(BB_EV_PUBFAIL, 0, 0, 0);
+    }
+
+    // ---- stay-connected mode: skip the disconnect entirely while active ----
+    if (g_stay_request_s) {
+      uint32_t now_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
+      g_stay_until_s = now_s + g_stay_request_s;
+      ESP_LOGI(TAG, "stay mode: connected for %lus", (unsigned long) g_stay_request_s);
+      g_stay_request_s = 0;
+    }
+    while (g_stay_until_s) {
+      uint32_t now_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
+      if (now_s >= g_stay_until_s) {
+        g_stay_until_s = 0;
+        cmd_set_stay_active(0);
+        ESP_LOGI(TAG, "stay mode expired, resuming duty cycle");
+        break;
+      }
+      cmd_set_stay_active(g_stay_until_s - now_s);
+      httpd_set_status(g_epoch_seq, g_conn_fails, g_uplink_fails);
+      vTaskDelay(pdMS_TO_TICKS(500));
+      uint32_t mins = 0;
+      if (cmd_take_stay(&mins)) {
+        g_stay_until_s = now_s + mins * 60;
+        ESP_LOGI(TAG, "stay extended: %lus more", (unsigned long) (mins * 60));
+      }
+      if (cmd_take_cancel()) {
+        g_stay_until_s = 0;
+        g_cap_pending = false;
+        cmd_set_stay_active(0);
+        ESP_LOGI(TAG, "stay cancelled by command");
+        break;
+      }
+      if (cmd_take_config_refresh()) {
+#ifdef OTA_HOST
+        config_invalidate_fp();
+        tracked_fetch_update();
+#endif
+      }
+    }
+  } else {
+    g_conn_fails++;
+    blackbox_event(BB_EV_NOIP, 0, 0, 0);
+    ESP_LOGW(TAG, "no ip in uplink window, skipping publish (connfails=%lu)", (unsigned long) g_conn_fails);
+  }
+
+  publish_mqtt_stop();
+  esp_wifi_disconnect();
+  vTaskDelay(pdMS_TO_TICKS(600));  // deauth needs airtime or the ap keeps stale state
+  esp_wifi_stop();
+  httpd_stop_if_running();
+
+  // ================= PHASE 2: sniff window (or capture segment) =================
+  esp_wifi_start();
+  esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  TaskHandle_t hopper = NULL;
+  if (g_cap_pending) {
+    // capture shift: fixed channel, frame log for target macs. one segment per
+    // boot in the reboot-per-epoch architecture - frames live in plain ram and
+    // cannot survive the epoch-end restart, so each segment flushes inline
+    // below before the reboot.
+    if (g_cap_remaining_ms == 0)
+      g_cap_remaining_ms = g_cap_minutes * 60000UL;
+    uint32_t seg = g_cap_remaining_ms < 240000UL ? g_cap_remaining_ms : 240000UL;
+    ESP_LOGI(TAG, "capture segment: %lums on ch%d (remaining %lums)", (unsigned long) seg, g_cap_channel, (unsigned long) g_cap_remaining_ms);
+    capture_mode_begin((const uint8_t (*)[6]) g_cap_macs, g_cap_macs_n, g_cap_channel);
+    uint32_t waited = 0;
+    while (waited < seg) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      waited += 1000;
+      if (capture_frame_count() >= CAP_MAX_FRAMES - 20) {
+        ESP_LOGW(TAG, "capture buffer near full, flushing early");
+        break;
+      }
+    }
+    capture_mode_stop();
+    g_cap_remaining_ms -= waited < g_cap_remaining_ms ? waited : g_cap_remaining_ms;
+    if (g_cap_remaining_ms == 0) {
+      g_cap_done_hash = cap_id_hash(g_cap_id);
+      g_cap_pending = false;
+      g_cap_flush_pending = true;
+      ESP_LOGI(TAG, "capture %s complete, id marked done", g_cap_id);
+    }
+  } else {
+    capture_reset_epoch();
+    promiscuous_on();
     xTaskCreate(hop_task, "hop", 2048, NULL, 5, &hopper);
     uint32_t backoff_ms = 0;
     if (g_conn_fails > 0) {
@@ -381,260 +706,122 @@ void app_main(void) {
     uint32_t sniff_ms = SNIFF_MS + backoff_ms;
     ESP_LOGI(TAG, "sniff window start (%lums, connfails=%lu)", (unsigned long) sniff_ms, (unsigned long) g_conn_fails);
     vTaskDelay(pdMS_TO_TICKS(sniff_ms));
-    }  // end normal sniff window (capture shift replaces it when tasked)
     if (hopper) {
       vTaskDelete(hopper);
       hopper = NULL;
     }
     esp_wifi_set_promiscuous(false);
-    // measured on desk soak: after a promiscuous hopping window the sta-mode rx
-    // path is deaf - scan finds nothing even with beacons at -40, pinned auth
-    // expires. cycling the driver fully (stop+start) gives the connect path a
-    // clean radio instead of inheriting whatever promiscuous leaves behind.
-    esp_wifi_stop();
-    vTaskDelay(pdMS_TO_TICKS(50));
-    esp_wifi_start();
+  }
 
-    // ---- uplink window: associate, publish, disconnect ----
-    ESP_LOGI(TAG, "uplink window start, cb=%lu drops=%lu heap=%lu minheap=%lu",
-             (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.drops,
-             (unsigned long) esp_get_free_heap_size(), (unsigned long) esp_get_minimum_free_heap_size());
-    {
-      int shown = 0;
-      for (int i = 0; i < MAX_BEACONS && shown < 10; i++) {
-        beacon_entry_t *e = &g_cap.beacons[i];
-        if (!e->used)
-          continue;
-        ESP_LOGI(TAG, "  survey: '%s' ch%d rssi%d cnt%lu", e->ssid, e->rx_channel, e->rssi_max, (unsigned long) e->count);
-        shown++;
-      }
-      if (!shown)
-        ESP_LOGW(TAG, "  survey: beacon table EMPTY");
+  ESP_LOGI(TAG, "sniff window end, cb=%lu drops=%lu heap=%lu minheap=%lu",
+           (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.drops,
+           (unsigned long) esp_get_free_heap_size(), (unsigned long) esp_get_minimum_free_heap_size());
+  {
+    int shown = 0;
+    for (int i = 0; i < MAX_BEACONS && shown < 10; i++) {
+      beacon_entry_t *e = &g_cap.beacons[i];
+      if (!e->used)
+        continue;
+      ESP_LOGI(TAG, "  survey: '%s' ch%d rssi%d cnt%lu", e->ssid, e->rx_channel, e->rssi_max, (unsigned long) e->count);
+      shown++;
     }
-    wifi_config_t wc = {0};
-    strlcpy((char *) wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
-    strlcpy((char *) wc.sta.password, WIFI_PASSWORD, sizeof(wc.sta.password));
-    wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-    // scan is unreliable after a promiscuous hopping window (no_ap_found even
-    // with loud beacons) - but the sniff data itself says exactly where the
-    // strongest copy of our ssid lives. pin bssid+channel, skip scanning.
-    // scan-first: measured on the desk soak, pinned connects fail ~every time
-    // while scan connects succeed within seconds - the original scan-deafness
-    // theory was backwards on this hardware. survey data stays publish-only.
-    esp_wifi_set_config(WIFI_IF_STA, &wc);
-    bool published_ok = false;
-    xEventGroupClearBits(g_events, GOT_IP_BIT);
-    esp_err_t crc = esp_wifi_connect();
-    if (crc != ESP_OK)
-      ESP_LOGW(TAG, "esp_wifi_connect rc=%s", esp_err_to_name(crc));
+    if (!shown)
+      ESP_LOGW(TAG, "  survey: beacon table EMPTY");
+  }
 
-    uint32_t waited = 0;
-    bool got_ip = false;
-    bool retried = false;
-    while (waited < UPLINK_MAX_MS) {
-      if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & GOT_IP_BIT) {
-        got_ip = true;
-        break;
+  // capture flush: frames cannot survive the epoch-end reboot, so they publish
+  // here over a best-effort inline uplink. this is the one place the
+  // post-promiscuous coin-flip connect remains in the architecture: captures
+  // are interactive and operator-supervised, and the retries shift the odds.
+  if (capture_frame_count() > 0 || g_cap_flush_pending) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+      esp_wifi_stop();
+      vTaskDelay(pdMS_TO_TICKS(50));
+      esp_wifi_start();
+      esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+      esp_wifi_set_ps(WIFI_PS_NONE);
+      wifi_scan_config_t sc = {
+        .ssid = NULL, .bssid = NULL, .channel = 0,
+        .show_hidden = false, .scan_type = WIFI_SCAN_TYPE_PASSIVE,
+      };
+      esp_wifi_scan_start(&sc, true);
+      wifi_config_t wc = {0};
+      strlcpy((char *) wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
+      strlcpy((char *) wc.sta.password, WIFI_PASSWORD, sizeof(wc.sta.password));
+      wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+      esp_wifi_set_config(WIFI_IF_STA, &wc);
+      xEventGroupClearBits(g_events, GOT_IP_BIT);
+      esp_wifi_connect();
+      uint32_t waited = 0;
+      bool flush_ip = false;
+      while (waited < 10000) {
+        if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & GOT_IP_BIT) {
+          flush_ip = true;
+          break;
+        }
+        waited += 500;
       }
-      waited += 500;
-      if (!retried && waited >= 6000) {
-        retried = true;
-        // second attempt drops the bssid/channel pin - if the pin data is
-        // wrong the first try can never succeed, and a scan connect costs
-        // nothing but a little time we already budgeted.
-        wc.sta.bssid_set = 0;
-        wc.sta.channel = 0;
-        esp_wifi_set_config(WIFI_IF_STA, &wc);
-        ESP_LOGW(TAG, "no ip after 6s, retrying connect (scan, no pin)");
-        crc = esp_wifi_connect();
-        if (crc != ESP_OK)
-          ESP_LOGW(TAG, "retry esp_wifi_connect rc=%s", esp_err_to_name(crc));
-      }
-    }
-
-    if (got_ip) {
-      {
-        wifi_ap_record_t ap;
-        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
-          blackbox_event(BB_EV_CONNOK, 0, (int8_t) ap.rssi, (uint8_t) ap.primary);
-        else
-          blackbox_event(BB_EV_CONNOK, 0, 0, 0);
-      }
-      httpd_start_if_needed();
-      httpd_set_status(g_epoch_seq, g_conn_fails, g_uplink_fails);
-      if (g_conn_fails)
-        ESP_LOGI(TAG, "connect recovered after %lu failures", (unsigned long) g_conn_fails);
-      g_conn_fails = 0;
-      static bool sntp_started = false;
-      if (!sntp_started) {
-        sntp_started = true;
-        esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-#ifdef NTP_HOST
-        esp_sntp_setservername(0, NTP_HOST);
-#else
-        esp_sntp_setservername(0, "pool.ntp.org");
-#endif
-        esp_sntp_init();
-      }
+      if (!flush_ip)
+        continue;
       publish_mqtt_init();
-      // wait for mqtt session
       uint32_t mw = 0;
-      while (mw < 5000 && !publish_mqtt_ready()) {
+      while (mw < 4000 && !publish_mqtt_ready()) {
         vTaskDelay(pdMS_TO_TICKS(200));
         mw += 200;
       }
       if (publish_mqtt_ready()) {
-        vTaskDelay(pdMS_TO_TICKS(PUBLISH_SETTLE_MS / 4));
-        uint32_t up_s = boot_up_s();
-        time_t now = time(NULL);
-        uint32_t ts = now > 1700000000 ? (uint32_t) now : 0;
-        // consume pushed commands now that mqtt delivery has had its settle time
-        {
-          uint32_t mins = 0;
-          if (cmd_take_capture(g_cap_id, sizeof(g_cap_id), g_cap_macs, &g_cap_macs_n, &g_cap_channel, &g_cap_minutes)) {
-            g_cap_pending = true;
-            cap_remaining_reset();
-            ESP_LOGI(TAG, "capture tasked via push: id=%s ch%d", g_cap_id, g_cap_channel);
-          }
-          if (cmd_take_config_refresh())
-            config_invalidate_fp();
-          if (cmd_take_stay(&mins))
-            g_stay_request_s = mins * 60;
-          if (cmd_take_cancel()) {
-            g_cap_pending = false;
-            g_stay_request_s = 0;
-            g_stay_until_s = 0;
-            ESP_LOGI(TAG, "cancel consumed: capture+stay cleared");
-          }
-        }
-        publish_stats(up_s, (int) g_reset_reason, blackbox_boot_seq(), SNIFF_MS, ts, g_epoch_seq, g_conn_fails);
-        publish_beacons();
-        publish_probes();
-        if (capture_frame_count() > 0 || g_cap_flush_pending) {
-          int chunks = publish_capture(g_cap_id, capture_frames(), capture_frame_count());
-          ESP_LOGI(TAG, "capture uploaded: %d frames in %d chunks", capture_frame_count(), chunks);
-          capture_mode_reset();
-          g_cap_flush_pending = false;
-        }
-        ESP_LOGI(TAG, "published epoch");
-        blackbox_event(BB_EV_PUBOK, 0, 0, 0);
-        published_ok = true;
-        g_uplink_fails = 0;
-        g_boots_no_publish = 0;
-        // first successful publish proves this firmware works - cancel rollback
-        // validate only after repeated good publishes - a single publish proves
-        // almost nothing (the fleet bricked itself post-validation in a later
-        // crash). unvalidated firmware still rolls back on reboot until then.
-        static uint32_t good_publishes = 0;
-        good_publishes++;
-        const esp_partition_t *running = esp_ota_get_running_partition();
-        if (running && running->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY && good_publishes >= 2) {
-          esp_err_t mv = esp_ota_mark_app_valid_cancel_rollback();
-          if (mv == ESP_OK)
-            ESP_LOGI(TAG, "firmware validated after %lu publishes", (unsigned long) good_publishes);
-        }
-        vTaskDelay(pdMS_TO_TICKS(800));  // tcp flush margin
-#ifdef OTA_HOST
-        // ota check runs FIRST: if anything later in this window wedges the
-        // device, the rescue path has already had its chance to update.
-        bool updated = ota_check_and_update();
-        tracked_fetch_update();
-        if (updated) {
-          blackbox_flush();
-          publish_mqtt_stop();
-          esp_wifi_disconnect();
-          vTaskDelay(pdMS_TO_TICKS(700));  // let the deauth reach the ap before the radio dies
-          esp_restart();
-        }
-#endif
-      } else {
-        ESP_LOGW(TAG, "mqtt never ready, skipping publish");
-        blackbox_event(BB_EV_PUBFAIL, 0, 0, 0);
-      }
-      // mqtt intentionally NOT stopped here - stay mode needs it live.
-      // publish_mqtt_stop() runs after the stay loop, before the disconnect.
-    } else {
-      g_conn_fails++;
-      blackbox_event(BB_EV_NOIP, 0, 0, 0);
-      ESP_LOGW(TAG, "no ip in %dms, skipping publish (connfails=%lu)", UPLINK_MAX_MS, (unsigned long) g_conn_fails);
-    }
-    // self-healing: a firmware that cannot reach the network cannot be ota-rescued.
-    // after enough consecutive failures, reboot - with rollback enabled the
-    // bootloader reverts unvalidated firmware to the previous working slot.
-    if (!published_ok) {
-      g_uplink_fails++;
-      if (g_uplink_fails >= 4) {
-        ESP_LOGE(TAG, "%lu consecutive uplink failures, rebooting for rollback", (unsigned long) g_uplink_fails);
-        blackbox_flush();
-        vTaskDelay(pdMS_TO_TICKS(200));
-        esp_restart();
-      }
-    }
-
-    // ---- stay-connected mode: skip the disconnect entirely while active ----
-    if (got_ip) {
-      if (g_stay_request_s) {
-        uint32_t now_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
-        g_stay_until_s = now_s + g_stay_request_s;
-        ESP_LOGI(TAG, "stay mode: connected for %lus", (unsigned long) g_stay_request_s);
-        g_stay_request_s = 0;
-      }
-      while (g_stay_until_s) {
-        uint32_t now_s = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
-        if (now_s >= g_stay_until_s) {
-          g_stay_until_s = 0;
-          cmd_set_stay_active(0);
-          ESP_LOGI(TAG, "stay mode expired, resuming duty cycle");
-          break;
-        }
-        cmd_set_stay_active(g_stay_until_s - now_s);
-        httpd_set_status(g_epoch_seq, g_conn_fails, g_uplink_fails);
+        int chunks = publish_capture(g_cap_id, capture_frames(), capture_frame_count());
+        ESP_LOGI(TAG, "capture uploaded: %d frames in %d chunks", capture_frame_count(), chunks);
+        capture_mode_reset();
+        g_cap_flush_pending = false;
         vTaskDelay(pdMS_TO_TICKS(500));
-        // live command service - this is the point of stay mode
-        uint32_t mins = 0;
-        if (cmd_take_stay(&mins)) {
-          g_stay_until_s = now_s + mins * 60;
-          ESP_LOGI(TAG, "stay extended: %lus more", (unsigned long) (mins * 60));
-        }
-        if (cmd_take_cancel()) {
-          g_stay_until_s = 0;
-          g_cap_pending = false;
-          cmd_set_stay_active(0);
-          ESP_LOGI(TAG, "stay cancelled by command");
-          break;
-        }
-        if (cmd_take_config_refresh()) {
-#ifdef OTA_HOST
-          config_invalidate_fp();
-          tracked_fetch_update();
-#endif
-        }
-        // capture tasked mid-stay: queued state is consumed at the next uplink
-        // publish like any other tasking - nothing to do here
       }
+      publish_mqtt_stop();
+      esp_wifi_disconnect();
+      vTaskDelay(pdMS_TO_TICKS(400));
+      break;
     }
-
-    publish_mqtt_stop();
-    esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(600));  // deauth needs airtime or the ap keeps stale state
-    esp_wifi_stop();
-    httpd_stop_if_running();
-    // flight recorder: flush the cycle's events now that the radio is stopped
-    // (nvs writes with the radio live were the crash-loop), then the heartbeat
-    // watermark. the watermark advancing is what separates "powered but
-    // failing" from "dead" in the postmortem.
-    blackbox_flush();
-    {
-      static uint32_t last_hb_up = 0;
-      uint32_t up_s = boot_up_s();
-      if (up_s - last_hb_up >= 300 || (last_hb_up == 0 && up_s >= 60)) {
-        last_hb_up = up_s;
-        blackbox_heartbeat(up_s);
-      }
-    }
-    // note: esp_wifi_restore() here breaks the next connect outright - the driver
-    // loses more state than the config re-set restores. marauder can afford it
-    // because it never connects; we cannot.
-    // loop: next sniff window
   }
+
+  // ================= PHASE 3: record, validate, reboot =================
+  // payloads built now cannot publish this boot - the radio is
+  // promiscuous-contaminated. they serialize into the noinit store and the
+  // next boot replays them on its pristine-radio uplink.
+  publish_record_begin();
+  {
+    uint32_t up_s = boot_up_s();
+    time_t now = time(NULL);
+    uint32_t ts = now > 1700000000 ? (uint32_t) now : 0;
+    publish_stats(up_s, (int) g_reset_reason, blackbox_boot_seq(), SNIFF_MS, ts, g_epoch_seq, g_conn_fails);
+    publish_beacons();
+    publish_probes();
+  }
+  publish_record_end(g_epoch_seq);
+
+  // validation: one full epoch - boot, pristine uplink publish, sniff, record
+  // - proves every stage of the pipeline. unvalidated firmware that fails any
+  // of them reboots unmarked here and the bootloader rolls it back.
+  if (published_ok) {
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (running && running->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY) {
+      esp_err_t mv = esp_ota_mark_app_valid_cancel_rollback();
+      if (mv == ESP_OK)
+        ESP_LOGI(TAG, "firmware validated after one full epoch");
+    }
+  }
+
+  // flight recorder: flush the cycle's events (nvs writes with the radio live
+  // were the crash-loop), then the heartbeat watermark.
+  blackbox_flush();
+  {
+    static uint32_t last_hb_up = 0;
+    uint32_t up_s = boot_up_s();
+    if (up_s - last_hb_up >= 300 || (last_hb_up == 0 && up_s >= 60)) {
+      last_hb_up = up_s;
+      blackbox_heartbeat(up_s);
+    }
+  }
+  ESP_LOGI(TAG, "epoch %lu complete, rebooting for pristine uplink", (unsigned long) g_epoch_seq);
+  vTaskDelay(pdMS_TO_TICKS(100));
+  esp_restart();
 }

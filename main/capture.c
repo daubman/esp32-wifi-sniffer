@@ -249,43 +249,32 @@ static void handle_probe_req(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, in
 // rough airtime estimate in microseconds. exact rate tables are unnecessary for
 // utilization - consistency across epochs is what matters. ht dominates modern
 // traffic; legacy fallback 24mbit-ish for ofdm, 1-2mbit for long preamble cck.
+// c5-era rxctrl (wifi-mac v3): the flat mcs/cwb/sgi fields are gone - he rates
+// live inside raw he-siga bitfields. exact rate tables were never the point
+// (consistency across epochs is), so phy class maps to a representative
+// bitrate. the c5 is a 20mhz-only radio, which compresses the real rate
+// spread and makes the class approximation better, not worse.
 static uint32_t estimate_airtime_us(const wifi_pkt_rx_ctrl_t *rx) {
   uint32_t len = rx->sig_len;
   if (len == 0)
     return 0;
   uint32_t bitrate_x10;  // 10x mbps to keep integer math
-  if (rx->sig_mode == 1 || rx->sig_mode == 3) {
-    // ht/vht: mcs 0-7 base rates at 20mhz long gi, x2 for 40mhz, ~x1.11 for sgi
-    static const uint16_t mcs_x10[8] = {65, 130, 195, 260, 390, 520, 585, 650};
-    uint8_t mcs = rx->mcs > 7 ? 7 : rx->mcs;
-    bitrate_x10 = mcs_x10[mcs];
-    if (rx->cwb)
-      bitrate_x10 *= 2;
-    if (rx->sgi)
-      bitrate_x10 = bitrate_x10 * 10 / 9;
-    // extra spatial streams (mcs 8-76) are squashed into the cap - fine
-  } else {
-    // legacy rate field: units of 0.5mbit for ofdm rates in the hw encoding.
-    // cck management/beacon traffic is what dominates non-ht here; approximate.
+  switch (rx->cur_bb_format) {
+  case 0:  // 11b cck - rate field is the hw encoding, beacons/mgmt live here
     switch (rx->rate) {
     case 0x0b: bitrate_x10 = 10; break;    // 1 mbit
     case 0x0f: bitrate_x10 = 20; break;    // 2 mbit
     case 0x0a: bitrate_x10 = 55; break;    // 5.5
     case 0x0e: bitrate_x10 = 110; break;   // 11
-    case 0x09: bitrate_x10 = 60; break;    // 6
-    case 0x0d: bitrate_x10 = 90; break;    // 9
-    case 0x08: bitrate_x10 = 120; break;   // 12
-    case 0x0c: bitrate_x10 = 180; break;   // 18
-    case 0x00: bitrate_x10 = 240; break;   // 24
-    case 0x04: bitrate_x10 = 360; break;   // 36
-    case 0x02: bitrate_x10 = 480; break;   // 48
-    case 0x06: bitrate_x10 = 540; break;   // 54
-    default: bitrate_x10 = 240; break;
+    default: bitrate_x10 = 55; break;
     }
+    break;
+  case 1: bitrate_x10 = 240; break;   // legacy ofdm (11a/g) mixed rates
+  case 2: bitrate_x10 = 300; break;   // ht
+  case 3: bitrate_x10 = 400; break;   // vht
+  default: bitrate_x10 = 500; break;  // he su/mu/ersu/tb + vht-mu: modern traffic
   }
-  if (bitrate_x10 == 0)
-    return 0;
-  // airtime = preamble (20us-ish ht, ~96-192 cck - flattened) + payload time
+  // airtime = preamble (20us-ish, flattened) + payload time
   uint32_t payload_us = (uint32_t) ((len * 8ULL * 10ULL) / bitrate_x10);
   return 20 + payload_us;
 }
@@ -456,7 +445,9 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
 
   uint32_t airtime = estimate_airtime_us(&pkt->rx_ctrl);
   g_cap.airtime_us[rxch] += airtime;
-  if (pkt->rx_ctrl.sig_mode == 1 || pkt->rx_ctrl.sig_mode == 3)
+  // modernization mix: anything ht or newer (ht/vht/he variants all count) -
+  // cur_bb_format 2+ is everything after legacy ofdm/cck.
+  if (pkt->rx_ctrl.cur_bb_format >= 2)
     g_cap.ht_frames[rxch]++;
   // noise floor: only present on some s3 frames, ignore zero garbage
   if (pkt->rx_ctrl.noise_floor < 0 && pkt->rx_ctrl.noise_floor > -128) {

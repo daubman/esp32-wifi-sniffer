@@ -14,12 +14,23 @@
 #define FW_VERSION "dev"
 #endif
 
+// per-target ota streams: a c5 must never consume the s3 fleet image (wrong
+// architecture = manual-reflash brick), and the s3 fleet must never see the
+// c5 experiments. the s3 keeps the legacy filenames for fleet compatibility.
+#if CONFIG_IDF_TARGET_ESP32C5
+#define OTA_VERSION_FILE "version-c5.txt"
+#define OTA_FIRMWARE_FILE "firmware-c5.bin"
+#else
+#define OTA_VERSION_FILE "version.txt"
+#define OTA_FIRMWARE_FILE "firmware.bin"
+#endif
+
 static const char *TAG = "ota";
 
 // check + update. returns true if an update was applied (caller should reboot).
 bool ota_check_and_update(void) {
   char url[128];
-  snprintf(url, sizeof(url), "http://%s:8088/version.txt", OTA_HOST);
+  snprintf(url, sizeof(url), "http://%s:8088/%s", OTA_HOST, OTA_VERSION_FILE);
   esp_http_client_config_t vc = {.url = url, .timeout_ms = 4000};
   esp_http_client_handle_t h = esp_http_client_init(&vc);
   if (!h)
@@ -58,7 +69,7 @@ bool ota_check_and_update(void) {
   ESP_LOGW(TAG, "update available: %s -> %s, downloading", FW_VERSION, vbuf);
 
   char fwurl[128];
-  snprintf(fwurl, sizeof(fwurl), "http://%s:8088/firmware.bin", OTA_HOST);
+  snprintf(fwurl, sizeof(fwurl), "http://%s:8088/%s", OTA_HOST, OTA_FIRMWARE_FILE);
   esp_http_client_config_t fc = {.url = fwurl, .timeout_ms = 15000, .keep_alive_enable = true};
   esp_https_ota_config_t oc = {
       .http_config = &fc,

@@ -1,3 +1,6 @@
+#include "esp_attr.h"
+#include "esp_rom_crc.h"
+#include <stddef.h>
 #include "capture.h"
 #include "cmd.h"
 #include "secrets.h"
@@ -126,28 +129,142 @@ static void json_escape(char *out, size_t outsz, const char *in) {
 
 static char g_bssid[18] = "";
 static int g_bssid_rssi = 0;
+
+// secondary-ssid probe results, set once per epoch before publish_stats
+static int g_probe_ok = -1;  // -1 = not attempted this epoch
+static uint32_t g_probe_ms = 0;
+static int g_probe_rssi = 0;
+static int g_probe_ch = 0;
+void publish_set_probe(bool ok, uint32_t ms, int8_t rssi, uint8_t ch) {
+  g_probe_ok = ok ? 1 : 0;
+  g_probe_ms = ms;
+  g_probe_rssi = rssi;
+  g_probe_ch = ch;
+}
+
 void publish_set_bssid(const uint8_t bssid[6], int8_t rssi) {
   snprintf(g_bssid, sizeof(g_bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
            bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
   g_bssid_rssi = rssi;
 }
 
+// ===== epoch payload store: replay across the per-epoch reboot =====
+// on c5 silicon sta connects only work reliably on a pristine radio - after a
+// promiscuous hopping window they are a coin flip no matter how the driver is
+// reset (scan-first, stop/start, deinit/init all measured). so the epoch
+// inverts: uplink FIRST at boot before promiscuous ever runs, sniff second,
+// esp_restart to end the epoch. payloads built from sniff data therefore
+// cannot be published in the same boot that gathers them - they are recorded
+// here at sniff end and replayed at the next boot's uplink. noinit dram is
+// not zeroed across esp_restart, only across a real power cycle.
+#define STORE_MAGIC 0xC552A001u
+#define STORE_MAX_MSGS 8
+#define STORE_BLOB_CAP 36864
+
+typedef struct {
+  uint32_t magic;
+  uint32_t crc;
+  uint32_t epoch_seq;
+  uint32_t nmsgs;
+  uint32_t blob_used;
+  struct {
+    uint16_t tlen;
+    uint16_t plen;
+    uint32_t off;
+  } dir[STORE_MAX_MSGS];
+  char blob[STORE_BLOB_CAP];
+} epoch_store_t;
+
+static __NOINIT_ATTR epoch_store_t g_store;
+static bool g_recording = false;
+
+static uint32_t store_crc(void) {
+  return esp_rom_crc32_le(0, (const uint8_t *) &g_store.epoch_seq,
+                          sizeof(epoch_store_t) - offsetof(epoch_store_t, epoch_seq));
+}
+
+static int store_append(const char *topic, const char *payload, int len) {
+  if (g_store.nmsgs >= STORE_MAX_MSGS)
+    return -1;
+  int tlen = strlen(topic);
+  if (g_store.blob_used + (uint32_t) tlen + 1 + (uint32_t) len > STORE_BLOB_CAP)
+    return -1;
+  uint32_t off = g_store.blob_used;
+  memcpy(g_store.blob + off, topic, tlen + 1);
+  memcpy(g_store.blob + off + tlen + 1, payload, len);
+  g_store.dir[g_store.nmsgs].tlen = tlen;
+  g_store.dir[g_store.nmsgs].plen = len;
+  g_store.dir[g_store.nmsgs].off = off;
+  g_store.nmsgs++;
+  g_store.blob_used += tlen + 1 + len;
+  return len;
+}
+
+void publish_record_begin(void) {
+  g_store.nmsgs = 0;
+  g_store.blob_used = 0;
+  g_store.magic = 0;  // invalid until record_end completes the crc
+  g_recording = true;
+}
+
+void publish_record_end(uint32_t epoch_seq) {
+  g_recording = false;
+  g_store.epoch_seq = epoch_seq;
+  g_store.crc = store_crc();
+  g_store.magic = STORE_MAGIC;
+}
+
+bool publish_store_valid(void) {
+  return g_store.magic == STORE_MAGIC && g_store.crc == store_crc();
+}
+
+// replay the stored epoch payloads over the live mqtt session. the store is
+// invalidated after replay either way - data lost to a failed replay is the
+// same loss class as any failed publish, but stale data must never publish
+// twice.
+int publish_store_replay(void) {
+  if (!publish_store_valid())
+    return 0;
+  int n = 0;
+  for (uint32_t i = 0; i < g_store.nmsgs && i < STORE_MAX_MSGS; i++) {
+    const char *topic = g_store.blob + g_store.dir[i].off;
+    const char *payload = topic + g_store.dir[i].tlen + 1;
+    int rc = esp_mqtt_client_publish(g_client, topic, payload, g_store.dir[i].plen, 0, 0);
+    if (rc >= 0)
+      n++;
+  }
+  ESP_LOGI(TAG, "replayed %d/%lu stored payloads (epoch %lu)", n,
+           (unsigned long) g_store.nmsgs, (unsigned long) g_store.epoch_seq);
+  g_store.magic = 0;
+  return n;
+}
+
 static int pub(const char *suffix, const char *payload, int len) {
   char topic[96];
   snprintf(topic, sizeof(topic), "sniffer/%s/%s", publish_device_name(), suffix);
+  if (g_recording)
+    return store_append(topic, payload, len);
   return esp_mqtt_client_publish(g_client, topic, payload, len, 0, 0);
 }
 
 // stats json: per-channel counts incl retries/rssi misc, plus liveness counters
 int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails) {
-  int cap = 7680;
+  int cap = 10240;
   char *j = malloc(cap);
   if (!j)
     return -1;
-  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"ip\":\"%s\",\"jb\":\"%s\",\"jr\":%d,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"ch\":[",
+  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"ip\":\"%s\",\"jb\":\"%s\",\"jr\":%d,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu",
                    (unsigned long) uptime_s, rr, (unsigned long) boots, (unsigned long) sniff_ms,
                    (unsigned long) ts, FW_VERSION, (unsigned long) seq, (unsigned long) connfails, g_ip, g_bssid, g_bssid_rssi, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
+  if (g_probe_ok >= 0) {
+    n += snprintf(j + n, cap - n, ",\"pr\":{\"ok\":%d,\"ms\":%lu,\"rssi\":%d,\"ch\":%d}",
+                  g_probe_ok, (unsigned long) g_probe_ms, g_probe_rssi, g_probe_ch);
+    g_probe_ok = -1;  // consumed - a missed probe next epoch must not replay stale data
+  }
+  n += snprintf(j + n, cap - n, ",\"ch\":[");
   for (int c = 1; c <= MAX_CHANNEL; c++) {
+    if (!g_cap.dwell_ms[c] && !g_cap.mgmt[c] && !g_cap.data[c] && !g_cap.ctrl[c] && !g_cap.misc[c])
+      continue;
     int avg = g_cap.rssi_n[c] ? (int) (g_cap.rssi_sum[c] / g_cap.rssi_n[c]) : 0;
     int navg = g_cap.noise_n[c] ? (int) (g_cap.noise_sum[c] / (int32_t) g_cap.noise_n[c]) : 0;
     n += snprintf(j + n, cap - n, "%s{\"c\":%d,\"m\":%lu,\"d\":%lu,\"x\":%lu,\"e\":%lu,\"r\":%lu,\"ra\":%d,\"rm\":%d,\"air\":%lu,\"ht\":%lu,\"nf\":%d,\"nfx\":%d,\"dwe\":%lu,\"de\":%lu}",
