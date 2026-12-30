@@ -6,3 +6,4 @@ managed_components/
 dependencies.lock
 version.h
 __pycache__/
+c5smoke/main/secrets_c5.h

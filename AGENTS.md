@@ -333,3 +333,13 @@ lock field is `clientLockToApSetting`, and the rejection event string
 generically. Always read state back after a write; never trust the success
 response. The verified working auth chain and endpoint shapes are documented
 in the `tools/omada_query.py` docstring.
+
+## ESP32-C5 (XIAO) - verified facts from first contact (2026-12-29)
+
+Hardware: genuine Espressif silicon (OUI 10:bd:a3), RISC-V 240MHz, 384KB SRAM + 8MB PSRAM + 8MB flash, dual-band WiFi 6 20MHz-max, U.FL only. Stock FPC antenna A-01 (SKU 318020748) IS dual-band 2.4/5 - do not believe the spec sheet that says 2.4-only. Battery: BAT pads only, no connector; SGM40567 charges at 200mA, battery voltage readable on GPIO6 (GPIO26 = measure enable).
+
+Toolchain: ESP-IDF v6.1.1 minimum sane target (v5.5+ required for production C5). Flash layout DIFFERS from S3 fleet: bootloader at 0x2000 (not 0x0), partition 0x8000, app 0x10000. esptool auto-reset works over native USB-C, chip esp32c5. Default build flash size is 2MB - set 8MB explicitly in sdkconfig for production images.
+
+Verified capabilities (c5smoke/ test firmware, in repo): dual-band scan (35 5GHz networks heard), 5GHz STA assoc on DFS ch100 in <2s incl DHCP, 5GHz promiscuous capture nonzero, dual-band via esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO) AFTER esp_wifi_start (before start it returns ESP_ERR_WIFI_NOT_STARTED and silently leaves you 2.4-only-ish).
+
+THE C5 POWER-SAVE TRAP: with default modem sleep, association succeeds (full 11ax HE negotiation, state reaches run) then exactly 10s of silence and reason 204 beacon-timeout teardown, on both bands and both SSIDs. WIFI_PS_NONE fixes everything - the 10s is the AP's 11ax max-idle/TWT interaction with a sleeping station. Fleet firmware MUST set PS_NONE before connecting. Corollary fleet-intelligence: every normal IoT client DOES sleep, so if max-idle/TWT interop is marginal on Omada 6.4 APs, marginal clients network-wide are being silently evicted on this timer - this may be part of the deauth churn story.
