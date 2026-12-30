@@ -148,6 +148,16 @@ def render():
             out.append('sniffer_ssid_probe_channel{%s} %d' % (lbl, pr.get("ch", 0)))
         fw = s.get("fw", "")
         out.append('sniffer_firmware_info{%s,version="%s"} 1' % (lbl, esc(fw)))
+        # per-boot scan census: neighbor-environment ground truth. ap count
+        # per channel is the congestion answer scan-side (vs airtime which is
+        # traffic-side); max rssi is proximity; phy bitmask shows neighborhood
+        # modernization (1=b 2=g 4=n 8=ax 16=lr). c5-only - s3 firmware has no
+        # scan census.
+        for sc_ in s.get("scan", []):
+            sl = '%s,channel="%d"' % (lbl, sc_.get("c", 0))
+            out.append('sniffer_scan_ap_count{%s} %d' % (sl, sc_.get("n", 0)))
+            out.append('sniffer_scan_max_rssi_dbm{%s} %d' % (sl, sc_.get("r", 0)))
+            out.append('sniffer_scan_phy_bitmask{%s} %d' % (sl, sc_.get("p", 0)))
         for ch in s.get("ch", []):
             c = ch.get("c", 0)
             dwe = ch.get("dwe", 0)

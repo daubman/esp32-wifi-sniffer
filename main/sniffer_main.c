@@ -36,6 +36,7 @@ int publish_store_replay(void);
 void publish_mqtt_stop(void);
 bool publish_mqtt_ready(void);
 int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails);
+void publish_set_scan(const void *entries, int n);
 void publish_set_bssid(const uint8_t bssid[6], int8_t rssi);
 const char *publish_device_name(void);
 int publish_beacons(void);
@@ -559,6 +560,53 @@ void app_main(void) {
     };
     esp_wifi_scan_start(&sc, true);
     ESP_LOGI(TAG, "uplink scan done in %lums", (unsigned long) ((esp_timer_get_time() - scan_t0) / 1000));
+    // harvest the census before the driver reuses the scan buffers: per-channel
+    // ap count, strongest rssi, phy modes. this is the neighbor-environment
+    // dataset - occupancy drift, modernization, dfs avoidance in the wild.
+    {
+      typedef struct {
+        uint8_t ch, n;
+        int8_t rssi;
+        uint8_t phy;
+      } census_t;
+      static census_t census[64];
+      memset(census, 0, sizeof(census));
+      uint16_t apnum = 0;
+      esp_wifi_scan_get_ap_num(&apnum);
+      if (apnum > 100)
+        apnum = 100;
+      wifi_ap_record_t *recs = malloc(apnum * sizeof(wifi_ap_record_t));
+      if (recs) {
+        uint16_t got = apnum;
+        if (esp_wifi_scan_get_ap_records(&got, recs) == ESP_OK) {
+          for (int a = 0; a < got; a++) {
+            wifi_ap_record_t *r = &recs[a];
+            int slot = -1;
+            for (int s = 0; s < 64; s++) {
+              if (census[s].ch == r->primary) { slot = s; break; }
+              if (census[s].ch == 0 && census[s].n == 0) {
+                census[s].ch = r->primary;
+                census[s].rssi = -127;
+                slot = s;
+                break;
+              }
+            }
+            if (slot < 0)
+              continue;
+            census[slot].n++;
+            if (r->rssi > census[slot].rssi)
+              census[slot].rssi = r->rssi;
+            census[slot].phy |= (r->phy_11b ? 1 : 0) | (r->phy_11g ? 2 : 0) |
+                                (r->phy_11n ? 4 : 0) | (r->phy_11ax ? 8 : 0) | (r->phy_lr ? 16 : 0);
+          }
+          int cn = 0;
+          for (int s = 0; s < 64 && census[s].ch; s++)
+            cn++;
+          publish_set_scan(census, cn);
+        }
+        free(recs);
+      }
+    }
   }
 #ifdef WIFI_C1_SSID
   probe_secondary_ssid();

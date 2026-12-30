@@ -142,6 +142,26 @@ void publish_set_probe(bool ok, uint32_t ms, int8_t rssi, uint8_t ch) {
   g_probe_ch = ch;
 }
 
+// per-boot scan census: the uplink scan already sweeps every channel, and its
+// ap records are the neighbor-environment ground truth (802.11 congestion by
+// channel, band occupancy drift, dfs avoidance patterns in the wild). count
+// and strongest rssi per channel, plus a phy bitmask so modernization of the
+// neighborhood is visible over time.
+#define SCAN_CENSUS_MAX 64
+typedef struct {
+  uint8_t ch;
+  uint8_t n;
+  int8_t rssi;
+  uint8_t phy;  // bit0 b, bit1 g, bit2 n, bit3 ax, bit4 lr
+} scan_census_entry_t;
+static scan_census_entry_t g_scan[SCAN_CENSUS_MAX];
+static int g_scan_n = 0;
+void publish_set_scan(const void *entries, int n) {
+  int c = n < SCAN_CENSUS_MAX ? n : SCAN_CENSUS_MAX;
+  memcpy(g_scan, entries, c * sizeof(scan_census_entry_t));
+  g_scan_n = c;
+}
+
 void publish_set_bssid(const uint8_t bssid[6], int8_t rssi) {
   snprintf(g_bssid, sizeof(g_bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
            bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
@@ -260,6 +280,14 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
     n += snprintf(j + n, cap - n, ",\"pr\":{\"ok\":%d,\"ms\":%lu,\"rssi\":%d,\"ch\":%d}",
                   g_probe_ok, (unsigned long) g_probe_ms, g_probe_rssi, g_probe_ch);
     g_probe_ok = -1;  // consumed - a missed probe next epoch must not replay stale data
+  }
+  if (g_scan_n > 0) {
+    n += snprintf(j + n, cap - n, ",\"scan\":[");
+    for (int s = 0; s < g_scan_n && n < cap - 40; s++) {
+      n += snprintf(j + n, cap - n, "%s{\"c\":%d,\"n\":%d,\"r\":%d,\"p\":%d}",
+                    s ? "," : "", g_scan[s].ch, g_scan[s].n, g_scan[s].rssi, g_scan[s].phy);
+    }
+    n += snprintf(j + n, cap - n, "]");
   }
   n += snprintf(j + n, cap - n, ",\"ch\":[");
   for (int c = 1; c <= MAX_CHANNEL; c++) {
