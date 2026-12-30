@@ -233,8 +233,10 @@ of mistake is structurally impossible going forward.
   validation silently (mqtt still publishes) - check per-board frame
   counters, not just uptime. Rollback: copy the `*.good` snapshot in the ota
   dir over the live filenames, or revert+rerun deploy.sh.
-- v6 migration bonus: noise_floor is populated in the v6 rxctrl struct on
-  both targets - the long-dead noise metric may carry real data now.
+- noise_floor stays dead even on v6: the field exists in the struct but the
+  driver reports a flat -96/-97 on every frame on both targets (verified
+  post-migration 2026-12-30). it is a nominal constant, not a measurement.
+  the scan census is the congestion signal, do not chase per-frame noise.
 
 ## Firmware rules - violations caused fleet outages
 
