@@ -393,3 +393,32 @@ known loose end: minheap dipped to ~5kb in early boots (36kb static store +
 scan results + publish mallocs transiently overlap). it survives, but if
 random crashes appear, suspect memory before anything else and shrink
 STORE_BLOB_CAP or the beacons malloc.
+
+## c5 instrumentation catalog (2026-12-30 batch)
+
+metrics the c5 fleet now emits beyond the s3 baseline, all verified live:
+
+- `sniffer_scan_ap_count/max_rssi_dbm/phy_bitmask{channel}` - per-boot scan
+  census. neighbor-environment ground truth: scan-side congestion (vs airtime
+  traffic-side), proximity, phy modernization. the scan already ran every boot
+  for uplink prep; the data was being discarded. first census confirmed the
+  dfs story: neighbors crowd ch44/48, dfs channels nearly empty.
+- `sniffer_deauth_victim_subtype_frames{subtype}` - deauth (12) split from
+  disassoc (10). state-mismatch teardowns vs steering-style evictions.
+- `sniffer_deauth_victim_reason_frames{reason}` - reason codes per victim.
+  7 = class-3 from nonassociated sta (deauth-flood loop), 4 = inactivity
+  eviction, 8 = tp-link eviction variant seen in the tuya storm.
+- `sniffer_csa_beacons{bssid,to_ch}` - channel switch announcements. a dfs
+  evacuation is now visible as it happens. correlates with
+  WifiApChannelChanged / SnifferCsaHeard vmalert rules.
+- `sniffer_tracked_data_frames/retries/airtime_us_total{mac}` - per-victim
+  cumulative counters. drives SnifferDeviceDeadLink (retry share >50%
+  sustained = walking-dead state-mismatch loop).
+- adaptive 5ghz dwell: hop slots rebuilt per boot from cross-epoch activity
+  ema in noinit - hot channels earn extra slots, one slot rotates the cold
+  universe for discovery (ch40 appeared within an hour of deployment, proving
+  the rotation). seed list only used cold.
+
+ota timing note: a c5 ota cycle darks the board for 15-20 minutes (download
+in the uplink window, validation epoch, rollback guard). SnifferStale is
+tuned to 1260s to ride this - do not tune it back down.
