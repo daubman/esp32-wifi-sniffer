@@ -248,6 +248,15 @@ but 0x3x as unpublishable.
 
 ## Flashing procedure that works every time
 
+esp32-c5 differences, verified 2026-12-30 on the xiao boards: no bridge chip
+(native usb only, so there is no parking dance - esptool resets into download
+mode itself), `--chip esp32c5`, and the bootloader offset is **0x2000**, not
+0x0. Flashing the s3 layout onto a c5 "verifies" cleanly but the rom never
+finds the bootloader - the board looks dead. sniffer_flash.py now
+auto-detects chip type via esptool chip-id and picks the right offsets and
+procedure for either family, so the same one command works for both.
+
+
 `tools/sniffer_flash.py --bin-dir <dir>`: parks the chip in download mode via
 the bridge control lines, flashes all four images through the native port,
 resets through the bridge, captures the first 40s of console. If the boot log
