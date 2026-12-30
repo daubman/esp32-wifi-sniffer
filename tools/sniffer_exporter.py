@@ -98,6 +98,14 @@ def render():
         out.append('sniffer_epoch_seq{%s} %s' % (lbl, s.get("seq", 0)))
         out.append('sniffer_boot_count{%s} %s' % (lbl, s.get("boots", 0)))
         out.append('sniffer_connect_failures{%s} %s' % (lbl, s.get("connfails", 0)))
+        # secondary-ssid probe: association canary injected as "pr" in stats by
+        # dual-ssid firmware. absent on single-ssid boards - no series emitted.
+        pr = s.get("pr")
+        if pr:
+            out.append('sniffer_ssid_probe_ok{%s} %d' % (lbl, 1 if pr.get("ok") else 0))
+            out.append('sniffer_ssid_probe_ms{%s} %d' % (lbl, pr.get("ms", 0)))
+            out.append('sniffer_ssid_probe_rssi{%s} %d' % (lbl, pr.get("rssi", 0)))
+            out.append('sniffer_ssid_probe_channel{%s} %d' % (lbl, pr.get("ch", 0)))
         fw = s.get("fw", "")
         out.append('sniffer_firmware_info{%s,version="%s"} 1' % (lbl, esc(fw)))
         for ch in s.get("ch", []):
