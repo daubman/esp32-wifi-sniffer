@@ -149,6 +149,28 @@ Verifying a deployed board is actually where you think it is:
    drops ~10-20 dB versus interior positions. If one AP is weak and others
    strong, the board is probably inside near the strong ones, not outside.
 
+
+### Query methodology: instant queries LIE for sparse series (verified 2026-12-30)
+
+sniffer_beacon_rssi_max series only update when the board actually heard that
+channel in a recent epoch, and the values decay. An instant query therefore
+misses any channel not heard in the last few minutes and makes it look like
+the board never hears it - this produced a false "ch132 scan anomaly" panic
+that range data immediately disproved. For any question about what a board
+hears, ALWAYS use query_range with a trailing window:
+
+  count by (device, channel) (last_over_time(sniffer_beacon_rssi_max[30m]))
+
+stepped over hours. Presence in trailing windows is the truth; absence in an
+instant query is noise.
+
+### 6GHz is invisible to the entire fleet - hardware, not fixable in code
+
+The EAP772 and EAP787 are tri-band Wi-Fi 7 with active 6GHz radios
+(radioSetting6g in the controller). No esp32-c5 or s3 can hear 6GHz at all.
+Fleet RF truth covers 2.4GHz and 5GHz only. Anything involving 6GHz -
+MLO fast lanes, wifi7 client behavior, backhaul choices - has zero sniffer
+visibility and must be measured client-side or controller-side.
 ## Wedge signature - an AP radio that cannot accept new clients
 
 Verified on a TP-Link Omada EAP 2.4GHz radio 2026-12-10, after it silently
