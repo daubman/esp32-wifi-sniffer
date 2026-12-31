@@ -7,6 +7,12 @@ first, which is why they are written down.
 
 ## Clone-board hardware reality
 
+Scope note: this section is about the cheap clone ESP32-S3 dev boards. The
+Seeed XIAO ESP32-C5 boards are genuine, uniform hardware - do NOT cite
+clone-bin variance (flash brand, power-component lottery) when a c5
+misbehaves. The verified c5 failure modes are the control-line traps
+documented in the flashing section below.
+
 Cheap ESP32-S3 dev boards are NOT uniform, even within one order. Traits
 that vary and matter:
 
@@ -292,6 +298,37 @@ resets through the bridge, captures the first 40s of console. If the boot log
 does not appear within 20s of flash completion, power-cycle the board - do not
 re-flash blindly. If esptool cannot sync at all: hold BOOT while plugging in,
 release after two seconds, flash inside the download-mode window.
+
+### c5 control-line traps - verified the hard way 2026-12-30 (sniffer-cf585c)
+
+Two traps cost an hour on the third xiao c5, and both are host-side behavior,
+not board defects:
+
+**Trap 1: mid-flash drop contaminates every subsequent attempt.** If a flash
+dies partway (serial stream stops, "no serial data received"), the board can
+end up with a VALID bootloader (hash verified) but a partial app - a
+bootlooping brick. esptool's post-failure reset boots it into that loop, so
+every later flash attempt fights a chip in an unknown state: sometimes sync
+fails outright, sometimes it connects and dies at a random point. The
+inconsistent failure points are the signature. Do not probe piecemeal
+(erase-region tests just deepen the hole). The only correct recovery: hold
+BOOT while plugging in (guaranteed clean download mode, broken firmware never
+runs), then `esptool erase-flash`, then write all four images in one pass -
+in that session the flash completed in 6 seconds flat where an hour of
+retries had failed.
+
+**Trap 2: host serial sessions strap the chip into download mode.** After a
+verified flash, if the board shows stable usbmodem enumeration but ZERO
+console output and no metrics, check whether you have been opening the port.
+Opening the serial port drives the usb control lines, and the control-line
+state at reset decides the boot strap: `boot:0x8 (DOWNLOAD(UART0/USB))` in
+the ROM banner means control-line state, not flash content, selected download
+mode - the chip NEVER booted. Repeating console-capture attempts re-enter
+download mode every time. Escape: close every host session touching the port,
+have the user power-cycle with nothing attached, and judge purely by
+VictoriaMetrics. Console observation of a freshly flashed c5 is only safe
+BEFORE the first reset (sniffer_flash.py's built-in capture), never as a
+diagnostic after poking the port.
 
 ### The strict cold-first-boot variant, and its documented negative result
 
