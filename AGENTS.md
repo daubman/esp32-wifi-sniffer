@@ -298,6 +298,19 @@ lacks a ds-params ie - before this they exported as channel=0 junk series.
 rx attribution is proven accurate (0/4188 mismatches) so the fallback is
 exact.
 
+## post-scan connect impairment - architectural constraint (2027-01-01)
+
+connects before any scan/promiscuous work on the pristine radio succeed
+~100% in ~1.6-1.9s fleet-wide (connms measurement). connects attempted
+after the census scan + stop/start cycle in phase 2 - the probe path -
+succeed only 20-100% depending on position, with identical hardware and
+networks. the driver carries scan/reinit state that impairs subsequent
+connects even when the scan was synchronous and completed. implication:
+anything that must associate should do so in phase 1 on the pristine
+radio; phase-2 connects are inherently noisy measurements. this is why
+the probe can never be a clean canary without moving it back into the
+uplink window, which costs capture-critical seconds there.
+
 ## probe interpretation boundary (measured 2027-01-01)
 
 the probe retry logic is confirmed working: 6041-6341ms probe successes are
