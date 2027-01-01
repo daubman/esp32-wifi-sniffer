@@ -395,6 +395,31 @@ promiscuous mode. directionally correct (5ghz reads near-empty and the
 network really is near-empty) but absolute airtime figures on ax-heavy
 channels are a floor, not a ceiling.
 
+## Passive retry measurement is structurally inflated - never alert on it
+
+Discovered 2027-01-01 when SnifferDeviceDeadLink pinned 14 simultaneous
+actives for 17h (15 of 35 tracked victims above 50% retry share at once)
+while the network was verifiably healthy. A passive observer cannot measure
+retry share accurately because the decode probability of a frame correlates
+with whether it was retried:
+
+- first transmissions fly as high-mcs a-mpdu aggregates; at marginal
+  receive positions the sniffer mis-decodes or misses them entirely
+- retransmissions are repeated copies, often dropped to more robust rates,
+  so they are disproportionately decodable
+- the counted population is therefore skewed toward exactly the frames that
+  needed retry, inflating measured retry share by an unquantifiable factor
+  that varies per talker, per position, per hour
+
+Proof of artifact: the heaviest "dead" victim (foscam camera, measured
+56-91% retry share across all six boards simultaneously) showed rssi -38dbm
+and omada controller health score 10 at the same moment. No threshold
+separates artifact from real dead links, so no per-victim retry alert can
+ever be actionable. The metrics stay exported for dashboards where relative
+change in the same victim over time may still carry signal. Network-wide
+aggregate ratios (SnifferRetryStorm) remain usable for acute-change
+detection only because the baseline absorbs the bias.
+
 ## Frame-type invisibility trap
 
 Per-device tracked stats count DATA frames only. A device that is scanning,

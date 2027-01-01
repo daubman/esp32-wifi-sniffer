@@ -19,6 +19,11 @@ import paho.mqtt.client as mqtt
 state = {}       # device -> topic-suffix -> payload dict
 arrival = {}     # device -> wallclock of last stats message
 presence = {}    # device -> 1/0 from retained state topic
+last_online = {}  # device -> epoch of last device-originated message. unlike
+                  # presence (a point-in-time state the scraper almost never
+                  # catches during the 15-30s uplink window), this is the
+                  # death-detection primitive: any live message proves life,
+                  # and the timestamp persists accurately across scrapes.
 lock = threading.Lock()
 
 CAPTURE_DIR = os.environ.get("CAPTURE_DIR", "/data/captures")
@@ -79,7 +84,7 @@ def own_bssids(snap):
 def esc(v):
     return str(v).replace("\\", "\\\\").replace('"', '\\"')
 
-def process_message(topic, payload):
+def process_message(topic, payload, retained=False):
     # one mqtt message -> state/presence/arrival/capture-spool. module-level so
     # unit tests drive it without a broker. payload is bytes.
     try:
@@ -88,16 +93,25 @@ def process_message(topic, payload):
             return
         dev, suffix = parts[1], parts[2]
         if suffix == "state":
-            # retained presence: plain string payload, not json
+            # retained presence: plain string payload, not json. online is
+            # device-originated proof of life; offline is broker lwt and
+            # proves nothing about the device being alive.
             with lock:
                 presence[dev] = 1 if payload.strip() == b"online" else 0
+                if payload.strip() == b"online" and not retained:
+                    last_online[dev] = time.time()
             return
         if suffix == "capture":
             spool_capture(dev, payload)
             with lock:
                 arrival[dev] = time.time()
+                if not retained:
+                    last_online[dev] = time.time()
             return
         obj = json.loads(payload)
+        if not retained:
+            with lock:
+                last_online[dev] = time.time()
         with lock:
             state.setdefault(dev, {})[suffix] = obj
             if suffix == "stats":
@@ -148,11 +162,15 @@ def render():
     now = time.time()
     expired = set(dev for dev, t in arr.items() if now - t > EXPIRE_S)
     ownset = own_bssids(snap)
-    for dev in sorted(set(list(snap) + list(arr) + list(pres))):
+    lon = dict(last_online)
+    for dev in sorted(set(list(snap) + list(arr) + list(pres) + list(lon))):
         lbl = 'device="%s"' % esc(dev)
         if dev in arr:
             out.append('sniffer_last_publish_timestamp{%s} %.3f' % (lbl, arr[dev]))
             out.append('sniffer_last_publish_age_seconds{%s} %.1f' % (lbl, max(0.0, now - arr[dev])))
+        if dev in lon:
+            out.append('sniffer_last_online_timestamp{%s} %.3f' % (lbl, lon[dev]))
+            out.append('sniffer_last_online_age_seconds{%s} %.1f' % (lbl, max(0.0, now - lon[dev])))
         if dev in pres:
             out.append('sniffer_online{%s} %d' % (lbl, pres[dev]))
     for dev, topics in sorted(snap.items()):
@@ -450,7 +468,7 @@ def main():
 
     def on_msg(c, u, m):
         last_msg_at[0] = time.time()
-        process_message(m.topic, m.payload)
+        process_message(m.topic, m.payload, retained=getattr(m, "retain", False))
 
     cl = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
     cl.on_message = on_msg
