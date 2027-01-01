@@ -321,7 +321,11 @@ in the connect path.
 
 ## probe and uplink telemetry semantics (2027-01-01 firmware)
 
-**the ssid probe runs every 4th epoch with two genuine connect attempts.**
+**the ssid probe targets the FALLBACK network** (IoT24 since the 2027-01-01
+migration; C1EveryDay before it) - it is a canary for the network the fleet
+is NOT using for transport, so a failing probe plus healthy uplinks means
+the fallback path specifically is sick. the probe runs every 4th epoch with
+two genuine connect attempts.**
 before this it ran every epoch as a SINGLE connect attempt - measuring the
 driver coin flip, not ap acceptance (observed 8-45% success on a healthy
 network). a probe failure after both retries now means the network really
