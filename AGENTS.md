@@ -291,6 +291,12 @@ was the dominant uplink failure mode (ced2c8 mean 6s, outliers 16s).
 verify migration health by comparing sniffer_connect_ms before/after
 per device and checking omada radioId for the espressif uplinks.
 
+refinements in the same deploy line: enforcement adapts - 3 consecutive
+failures shorten the window to 4s until any 5ghz success resets the
+streak. scan-based connects use ALL_CHANNEL_SCAN + BY_SIGNAL so marginal
+positions join their strongest 5ghz radio instead of first-in-scan-order
+(was converging the whole fleet onto ch100-main regardless of position).
+
 ## probe and uplink telemetry semantics (2027-01-01 firmware)
 
 **the ssid probe runs every 4th epoch with two genuine connect attempts.**
