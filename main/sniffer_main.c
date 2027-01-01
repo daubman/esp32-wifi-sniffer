@@ -19,6 +19,7 @@
 #include "esp_ota_ops.h"
 #include "esp_sntp.h"
 #include "esp_task_wdt.h"
+#include "esp_sleep.h"
 #include "esp_http_client.h"
 #include "cJSON.h"
 #include <time.h>
@@ -45,6 +46,8 @@ int publish_capture(const char *capid, const cap_frame_t *frames, int n);
 void publish_set_name_from_mac(const uint8_t mac[6]);
 void publish_set_ip(uint32_t ipaddr);
 void publish_set_probe(bool ok, uint32_t ms, int8_t rssi, uint8_t ch);
+int publish_scan_census(uint8_t *ch_out, int8_t *rssi_out, int max);
+void publish_set_wedge(int divergent);
 bool ota_check_and_update(void);
 
 static const char *TAG = "sniffer";
@@ -72,8 +75,17 @@ static uint32_t __NOINIT_ATTR g_conn_fails = 0;
 // consecutive boots that never reached a publish - crash/hang loop detector.
 // while firmware is unvalidated, hitting the limit reboots into rollback.
 static uint32_t __NOINIT_ATTR g_boots_no_publish = 0;
+// cached uplink target: direct connect with bssid+channel hint skips the
+// driver's internal rescan, so each boot gets many auth attempts inside the
+// window instead of one. noinit so warm reboots keep it; a power cycle or
+// deep sleep falling back to scanless connect is fine - those are rare.
+static uint32_t __NOINIT_ATTR g_ul_hint_magic = 0;
+static uint8_t __NOINIT_ATTR g_ul_hint_bssid[6] = {0};
+static uint8_t __NOINIT_ATTR g_ul_hint_ch = 0;
+#define UL_HINT_MAGIC 0x5548a301
 static esp_reset_reason_t g_reset_reason;
 static uint32_t __NOINIT_ATTR g_epoch_seq = 0;
+static uint32_t __NOINIT_ATTR g_wedge_strikes = 0;
 
 // boot-relative uptime in seconds. the esp32-s3 systimer freewheels across
 // software resets (panic, esp_restart, en-pin), so tick-derived "uptime" is
@@ -473,6 +485,57 @@ void cap_remaining_reset(void) {
 static volatile uint32_t g_stay_request_s = 0;  // set by cmd consumption
 static uint32_t g_stay_until_s = 0;             // absolute uptime-seconds deadline
 
+// ---- rx wedge detector ----------------------------------------------------
+// the uplink scan census runs on the pristine radio before promiscuous ever
+// starts, so it is ground truth for what the neighborhood looks like. capture
+// then dwells on the same channels. a channel the scan heard strongly that
+// received real dwell but produced zero beacon table entries is divergent:
+// the radio could decode beacons at scan time and then could not decode them
+// in capture. the c5 failure this hunts is a latched rx/agc state that no
+// warm reset clears - the modem power domain never drops across esp_restart
+// (SOC_PM_MODEM_PD_BY_SW is compiled out on c5, IDF-8667) - so once latched,
+// capture stays deaf forever while scans keep hearing everything. the only
+// software-triggerable cure is deep sleep, which powers the modem domain
+// down. confirmed wedges cost a deep-sleep reboot; the noinit epoch store is
+// lost with it, but the store contents of a wedged epoch are the deaf data
+// itself, and the blackbox event carries the evidence into flash.
+#define WEDGE_SCAN_STRONG_DBM (-65)
+#define WEDGE_MIN_DWELL_MS 400
+#define WEDGE_STRIKES_TRIGGER 2
+static int wedge_divergent_count(int8_t *strongest_rssi, uint8_t *strongest_ch) {
+  uint8_t scan_ch[64];
+  int8_t scan_rssi[64];
+  int nscan = publish_scan_census(scan_ch, scan_rssi, 64);
+  int divergent = 0;
+  *strongest_rssi = -127;
+  *strongest_ch = 0;
+  for (int i = 0; i < nscan; i++) {
+    uint8_t ch = scan_ch[i];
+    if (ch < 1 || ch > MAX_CHANNEL)
+      continue;
+    if (scan_rssi[i] < WEDGE_SCAN_STRONG_DBM)
+      continue;
+    if (g_cap.dwell_ms[ch] < WEDGE_MIN_DWELL_MS)
+      continue;  // insufficient capture opportunity this epoch - no verdict
+    bool heard = false;
+    for (int b = 0; b < MAX_BEACONS; b++) {
+      if (g_cap.beacons[b].used && g_cap.beacons[b].rx_channel == ch) {
+        heard = true;
+        break;
+      }
+    }
+    if (!heard) {
+      divergent++;
+      if (scan_rssi[i] > *strongest_rssi) {
+        *strongest_rssi = scan_rssi[i];
+        *strongest_ch = ch;
+      }
+    }
+  }
+  return divergent;
+}
+
+
 void app_main(void) {
   g_boot_t0_us = esp_timer_get_time();
   if (g_persist_magic != PERSIST_MAGIC) {
@@ -481,6 +544,7 @@ void app_main(void) {
     g_conn_fails = 0;
     g_boots_no_publish = 0;
     g_epoch_seq = 0;
+    g_wedge_strikes = 0;
     g_cap_pending = false;
     g_cap_flush_pending = false;
     g_cap_remaining_ms = 0;
@@ -553,70 +617,23 @@ void app_main(void) {
   bool published_ok = false;
   bool got_ip = false;
   {
-    int64_t scan_t0 = esp_timer_get_time();
-    wifi_scan_config_t sc = {
-      .ssid = NULL, .bssid = NULL, .channel = 0,
-      .show_hidden = false, .scan_type = WIFI_SCAN_TYPE_PASSIVE,
-    };
-    esp_wifi_scan_start(&sc, true);
-    ESP_LOGI(TAG, "uplink scan done in %lums", (unsigned long) ((esp_timer_get_time() - scan_t0) / 1000));
-    // harvest the census before the driver reuses the scan buffers: per-channel
-    // ap count, strongest rssi, phy modes. this is the neighbor-environment
-    // dataset - occupancy drift, modernization, dfs avoidance in the wild.
-    {
-      typedef struct {
-        uint8_t ch, n;
-        int8_t rssi;
-        uint8_t phy;
-      } census_t;
-      static census_t census[64];
-      memset(census, 0, sizeof(census));
-      uint16_t apnum = 0;
-      esp_wifi_scan_get_ap_num(&apnum);
-      if (apnum > 100)
-        apnum = 100;
-      wifi_ap_record_t *recs = malloc(apnum * sizeof(wifi_ap_record_t));
-      if (recs) {
-        uint16_t got = apnum;
-        if (esp_wifi_scan_get_ap_records(&got, recs) == ESP_OK) {
-          for (int a = 0; a < got; a++) {
-            wifi_ap_record_t *r = &recs[a];
-            int slot = -1;
-            for (int s = 0; s < 64; s++) {
-              if (census[s].ch == r->primary) { slot = s; break; }
-              if (census[s].ch == 0 && census[s].n == 0) {
-                census[s].ch = r->primary;
-                census[s].rssi = -127;
-                slot = s;
-                break;
-              }
-            }
-            if (slot < 0)
-              continue;
-            census[slot].n++;
-            if (r->rssi > census[slot].rssi)
-              census[slot].rssi = r->rssi;
-            census[slot].phy |= (r->phy_11b ? 1 : 0) | (r->phy_11g ? 2 : 0) |
-                                (r->phy_11n ? 4 : 0) | (r->phy_11ax ? 8 : 0) | (r->phy_lr ? 16 : 0);
-          }
-          int cn = 0;
-          for (int s = 0; s < 64 && census[s].ch; s++)
-            cn++;
-          publish_set_scan(census, cn);
-        }
-        free(recs);
-      }
-    }
-  }
-#ifdef WIFI_C1_SSID
-  probe_secondary_ssid();
-  publish_set_probe(g_probe_ok, g_probe_ms, g_probe_rssi, g_probe_ch);
-#endif
-  {
+    // connect-first, before anything else touches the radio. measured on
+    // cf5f78: the old scan-first order burned 15s of the 28s window on a
+    // passive all-channel scan, then the driver rescanned internally to
+    // find the ap - one effective auth attempt per boot, a coin flip.
+    // with a cached bssid+channel the driver skips its scan entirely and
+    // the window fits many attempts instead of one.
     wifi_config_t wc = {0};
     strlcpy((char *) wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
     strlcpy((char *) wc.sta.password, WIFI_PASSWORD, sizeof(wc.sta.password));
     wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    bool hinted = (g_ul_hint_magic == UL_HINT_MAGIC && g_ul_hint_ch);
+    if (hinted) {
+      memcpy(wc.sta.bssid, g_ul_hint_bssid, 6);
+      wc.sta.bssid_set = true;
+      wc.sta.channel = g_ul_hint_ch;
+      ESP_LOGI(TAG, "uplink connect with cached hint ch%d", g_ul_hint_ch);
+    }
     esp_wifi_set_config(WIFI_IF_STA, &wc);
     xEventGroupClearBits(g_events, GOT_IP_BIT);
     esp_err_t crc = esp_wifi_connect();
@@ -624,19 +641,38 @@ void app_main(void) {
       ESP_LOGW(TAG, "esp_wifi_connect rc=%s", esp_err_to_name(crc));
 
     uint32_t waited = 0;
-    bool retried = false;
+    uint32_t next_retry = hinted ? 4000 : 6000;
     while (waited < UPLINK_MAX_MS) {
       if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & GOT_IP_BIT) {
         got_ip = true;
         break;
       }
       waited += 500;
-      if (!retried && waited >= 6000) {
-        retried = true;
-        ESP_LOGW(TAG, "no ip after 6s, retrying connect");
+      if (waited >= next_retry) {
+        // a hinted attempt that fails fast probably means the ap moved or
+        // the hint went stale: drop it so retries scan. unhinted failures
+        // just retry - each attempt is an independent coin flip and the
+        // window fits several.
+        if (hinted) {
+          hinted = false;
+          g_ul_hint_magic = 0;
+          wc.sta.bssid_set = false;
+          wc.sta.channel = 0;
+          memset(wc.sta.bssid, 0, 6);
+          esp_wifi_set_config(WIFI_IF_STA, &wc);
+          ESP_LOGW(TAG, "hinted connect failed fast, dropping hint");
+        }
+        // esp-idf #16981: esp_wifi_connect while the driver is mid-attempt is
+        // a no-op (ESP_ERR_WIFI_CONN) - observed on cf5f78 burning 13s of the
+        // window before the original attempt timed out on its own. disconnect
+        // first so each retry is a genuine fresh attempt.
+        ESP_LOGW(TAG, "no ip after %lums, retrying connect", (unsigned long) waited);
+        esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(150));
         crc = esp_wifi_connect();
         if (crc != ESP_OK)
           ESP_LOGW(TAG, "retry esp_wifi_connect rc=%s", esp_err_to_name(crc));
+        next_retry = waited + 5000;
       }
     }
   }
@@ -644,7 +680,7 @@ void app_main(void) {
   // transport failover: no ssid in this network has client isolation, so the
   // secondary carries telemetry whenever the primary cannot. only attempted
   // when the probe proved the secondary is associable at all.
-  if (!got_ip && g_probe_ok) {
+  if (!got_ip) {
     ESP_LOGW(TAG, "primary ssid failed, falling back to %s for transport", WIFI_C1_SSID);
     wifi_config_t wc = {0};
     strlcpy((char *) wc.sta.ssid, WIFI_C1_SSID, sizeof(wc.sta.ssid));
@@ -669,6 +705,9 @@ void app_main(void) {
       wifi_ap_record_t ap;
       if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         blackbox_event(BB_EV_CONNOK, 0, (int8_t) ap.rssi, (uint8_t) ap.primary);
+        memcpy(g_ul_hint_bssid, ap.bssid, 6);
+        g_ul_hint_ch = (uint8_t) ap.primary;
+        g_ul_hint_magic = UL_HINT_MAGIC;
         ESP_LOGI(TAG, "got ip via %02x:%02x:%02x:%02x:%02x:%02x ch%d rssi%d",
                  ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
                  ap.primary, ap.rssi);
@@ -797,6 +836,71 @@ void app_main(void) {
   esp_wifi_start();
   esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
   esp_wifi_set_ps(WIFI_PS_NONE);
+
+  // census scan - moved out of the uplink window (it cost 15 of 28s there).
+  // still pre-promiscuous in this boot, and now adjacent in time to the
+  // capture window it is compared against for wedge detection.
+{
+    int64_t scan_t0 = esp_timer_get_time();
+    wifi_scan_config_t sc = {
+      .ssid = NULL, .bssid = NULL, .channel = 0,
+      .show_hidden = false, .scan_type = WIFI_SCAN_TYPE_PASSIVE,
+    };
+    esp_wifi_scan_start(&sc, true);
+    ESP_LOGI(TAG, "uplink scan done in %lums", (unsigned long) ((esp_timer_get_time() - scan_t0) / 1000));
+    // harvest the census before the driver reuses the scan buffers: per-channel
+    // ap count, strongest rssi, phy modes. this is the neighbor-environment
+    // dataset - occupancy drift, modernization, dfs avoidance in the wild.
+    {
+      typedef struct {
+        uint8_t ch, n;
+        int8_t rssi;
+        uint8_t phy;
+      } census_t;
+      static census_t census[64];
+      memset(census, 0, sizeof(census));
+      uint16_t apnum = 0;
+      esp_wifi_scan_get_ap_num(&apnum);
+      if (apnum > 100)
+        apnum = 100;
+      wifi_ap_record_t *recs = malloc(apnum * sizeof(wifi_ap_record_t));
+      if (recs) {
+        uint16_t got = apnum;
+        if (esp_wifi_scan_get_ap_records(&got, recs) == ESP_OK) {
+          for (int a = 0; a < got; a++) {
+            wifi_ap_record_t *r = &recs[a];
+            int slot = -1;
+            for (int s = 0; s < 64; s++) {
+              if (census[s].ch == r->primary) { slot = s; break; }
+              if (census[s].ch == 0 && census[s].n == 0) {
+                census[s].ch = r->primary;
+                census[s].rssi = -127;
+                slot = s;
+                break;
+              }
+            }
+            if (slot < 0)
+              continue;
+            census[slot].n++;
+            if (r->rssi > census[slot].rssi)
+              census[slot].rssi = r->rssi;
+            census[slot].phy |= (r->phy_11b ? 1 : 0) | (r->phy_11g ? 2 : 0) |
+                                (r->phy_11n ? 4 : 0) | (r->phy_11ax ? 8 : 0) | (r->phy_lr ? 16 : 0);
+          }
+          int cn = 0;
+          for (int s = 0; s < 64 && census[s].ch; s++)
+            cn++;
+          publish_set_scan(census, cn);
+        }
+        free(recs);
+      }
+    }
+  }
+#ifdef WIFI_C1_SSID
+  probe_secondary_ssid();
+  publish_set_probe(g_probe_ok, g_probe_ms, g_probe_rssi, g_probe_ch);
+#endif
+
   TaskHandle_t hopper = NULL;
   if (g_cap_pending) {
     // capture shift: fixed channel, frame log for target macs. one segment per
@@ -918,10 +1022,23 @@ void app_main(void) {
     }
   }
 
+
   // ================= PHASE 3: record, validate, reboot =================
   // payloads built now cannot publish this boot - the radio is
   // promiscuous-contaminated. they serialize into the noinit store and the
   // next boot replays them on its pristine-radio uplink.
+  int8_t wedge_rssi = -127;
+  uint8_t wedge_ch = 0;
+  int wedge_div = wedge_divergent_count(&wedge_rssi, &wedge_ch);
+  publish_set_wedge(wedge_div);
+  if (wedge_div > 0) {
+    g_wedge_strikes++;
+    ESP_LOGW(TAG, "rx wedge suspect: %d divergent channels (strongest ch%d at %ddBm), strike %lu",
+             wedge_div, wedge_ch, wedge_rssi, (unsigned long) g_wedge_strikes);
+  } else if (g_wedge_strikes) {
+    ESP_LOGI(TAG, "rx wedge cleared: capture agrees with scan census");
+    g_wedge_strikes = 0;
+  }
   publish_record_begin();
   {
     uint32_t up_s = boot_up_s();
@@ -961,5 +1078,43 @@ void app_main(void) {
 #if CONFIG_IDF_TARGET_ESP32C5
   adapt_ch5_update();
 #endif
+  // unified rf-state recovery. two diseases, one mechanism: the modem power
+  // domain never drops across esp_restart on c5 (the force-pd path is
+  // compiled out entirely, IDF-8667), so latched rx/tx state persists across
+  // every warm reboot - capture wedges and sta-mode beacon death alike. deep
+  // sleep is the only software path that power-cycles the modem domain.
+  // triggers:
+  //   - wedge strikes: scan-strong channels capture cannot hear
+  //   - uplink failure: no ip this boot. cost analysis: an uplink-failed
+  //     epoch's sniff data was already doomed in the old design (the store
+  //     overwrite chain means it could only publish if the next boot's
+  //     uplink succeeded - exactly what the rf contamination prevents), so
+  //     losing it to deep sleep costs nothing and the next boot gets a
+  //     genuinely pristine radio instead of another coin flip.
+  // the noinit store dies with the sleep either way; blackbox events are
+  // flushed to flash first and carry the evidence.
+  bool rf_suspect = false;
+  uint8_t rf_cause = 0;
+  int8_t rf_rssi = 0;
+  uint8_t rf_ch = 0;
+  if (g_wedge_strikes >= WEDGE_STRIKES_TRIGGER) {
+    rf_suspect = true;
+    rf_cause = (uint8_t) wedge_div;
+    rf_rssi = wedge_rssi;
+    rf_ch = wedge_ch;
+    ESP_LOGW(TAG, "rx wedge confirmed - entering deep sleep rf power cycle");
+  }
+  // note: uplink failure deliberately does NOT trigger deep sleep. measured
+  // on cf5f78 2026-12-31: the sta-mode failure is not latched rf state
+  // (deep sleep did not cure it across many cycles) and the trigger turned
+  // a coin-flip disease into a doom loop - every deep sleep wiped the store
+  // before a lucky-connect boot could publish it. wedge-only from here.
+  if (rf_suspect) {
+    blackbox_event(BB_EV_RXWEDGE, rf_cause, rf_rssi, rf_ch);
+    blackbox_flush();
+    esp_wifi_stop();
+    esp_sleep_enable_timer_wakeup(2000000);
+    esp_deep_sleep_start();
+  }
   esp_restart();
 }

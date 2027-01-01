@@ -36,63 +36,108 @@ hardware-different from the healthy ones, and you cannot answer that from
 memory. Read flash size and brand off the boot banner at first power-up and
 write them down.
 
-## The flash-corruption syndrome: scan-fine / auth-dead
+## The scan-fine / auth-dead syndrome (S3) - and what we got wrong about it
 
-The single most expensive diagnosis in this fleet's history, and the one
-most likely to be misdiagnosed as dead hardware. A board was within hours
-of being thrown out when the actual cure took ten minutes.
+A board was within hours of being thrown out when the cure took ten
+minutes. The empirical facts below are solid; the original mechanism
+explanation (flash corruption of phy calibration) was substantially wrong
+and is corrected here so nobody repeats the misdiagnosis.
 
-**Signature** (all of these together):
+**Observed signature** (all of these together, on an esp32-s3):
 
 - scanning works perfectly - surveys hear every AP at strong RSSI
 - 100% of association attempts die in AUTH_EXPIRE (reason=2) on every AP,
   every channel, at any distance including 2m line-of-sight
 - sibling boards on identical firmware connect flawlessly
 - blackbox shows rising `connfails` over days while `brownouts=0 panics=0
-  wdt=0` - no crashes, no power events, just connect failures compounding
-- boot log shows `phy_init: saving new calibration data due to checksum
-  failure` - the RF calibration in flash is corrupt and being regenerated
-  every boot
+  wdt=0`
+- erase_flash + reflash + power cycle cured it completely and permanently:
+  associated-in-40ms, IP-in-1.2s, clean since
 
-**Root cause**: corrupted flash contents, not dead silicon. Power loss
-mid-flash-write corrupts the sector being written; phy calibration and NVS
-live in flash; a radio transmitting with corrupt calibration emits frames
-APs cannot decode. RX is unaffected, which is what makes it look like a
-one-way hardware failure. It degrades progressively because the failure
-itself causes restart storms, and every restart writes flash again, often
-on the same unstable power that caused the original corruption. Budget
-flash (boya) appears worse at in-place rewrite recovery: the driver's own
-checksum-regeneration path kept running every boot without curing it.
+**What was wrong with the original writeup**:
 
-**The cure**: full flash erase, then reflash:
+- `phy_init: saving new calibration data due to checksum failure` is NOT
+  evidence of corruption. Espressif documents it as cosmetic (esp-idf
+  issue #14963): it fires on healthy boards at first boot after flashing
+  and after any full chip erase, because the cal data simply isn't in NVS
+  yet. Do not use it as a diagnostic.
+- Phy calibration data lives in the NVS `phy` namespace and genuine
+  corruption self-heals: the driver recalibrates and rewrites on boot.
+  There is no documented case of cal corruption producing persistent
+  band-selective or mode-selective deafness.
+- No case is documented where corrupt cal data killed TX while leaving RX
+  intact. The "corrupt calibration emits malformed frames" mechanism was
+  speculation presented as fact.
 
-```sh
-esptool --chip esp32s3 -p <native-port> erase_flash
-python3 tools/sniffer_flash.py --bin-dir <dir>
-```
+**What probably actually happened** (informed by the C5 wedge work, see
+below): the board carried a latched RF/modem state that survived warm
+resets, possibly combined with genuinely stale NVS phy data. The
+erase+reflash+power-cycle procedure cured it - but note the procedure
+includes a true power cycle AND an NVS wipe, so it cannot discriminate
+between the two. The lesson that survives either way: **erase+reflash is
+cheap and effective; never bin a board before trying it.**
 
-The board in question went from 100% auth failure to associated-in-40ms,
-IP-in-1.2s, publishing normally, and has been clean since.
+**What still holds**:
 
-**Diagnostic discipline this cost us**:
+1. Before concluding hardware death, eliminate firmware as a variable
+   with the esp-idf reference station example. On the afflicted board it
+   failed identically - proving the fault lived below the application.
+2. TX power reduction does nothing for this syndrome - tested down to
+   8.5dBm. Do not cargo-cult it.
+3. `connfails` trending upward over days is the prodrome worth alerting
+   on regardless of root cause.
 
-1. Before concluding hardware death, eliminate firmware as a variable with
-   the esp-idf reference station example (`examples/wifi/getting_started/station`).
-   It is the canonical minimal connect-and-hold firmware. On the corrupt
-   board it failed identically - which is precisely what proved the fault
-   lived below the application, in flash state rather than sniffer code.
-2. The clone-board folklore about reducing TX power to fix auth loops does
-   not apply to this syndrome - it was tested at length (down to 8.5dBm)
-   and did nothing, because the problem is malformed frames, not power.
-   Do not cargo-cult TX power reduction at it.
-3. Power instability is the upstream trigger, not the direct killer. The
-   board's blackbox had zero brownouts in 333 boots - power mattered
-   because of what it did to flash, not because of brownout resets. Good
-   bricks and stable outlets are cheap insurance for any duty-cycling
-   device that writes NVS.
-4. `connfails` trending upward over days is the prodrome. If your
-   monitoring can catch it there, you can erase-and-reflash at leisure
-   instead of after death.
+## The C5 RF-state wedge - the fleet's dominant failure mode (2026-12-31)
+
+Verified end-to-end on esp32-c5; this is the correct frame for most
+"deaf radio" mysteries on the C5 fleet, superseding flash-corruption
+theories.
+
+**Mechanism** (every link verified against esp-idf 6.1.1 source):
+
+- `esp_restart()` does NOT reset peripheral/RF state - Espressif documents
+  this. On the C5 specifically, modem power-down by software is an open
+  unimplemented work item (`TODO: [ESP32C5] IDF-8667` in phy_init.c);
+  `esp_wifi_bt_power_domain_off()` compiles to a no-op. No esp-idf API can
+  power-cycle the C5 modem domain outside sleep modes.
+- The RF analog/AGC state can therefore latch into a pathological mode
+  that survives any number of warm resets. Independent confirmation:
+  Zephyr issue documents "radio deaf after software reboot, stays deaf
+  until power cycle"; a documented C5 hardware AGC oscillation defect in
+  upper 5GHz (ESPARGOS/esp-sdr issue #5, reproduced on multiple boards) is
+  the likely trigger under sustained strong-signal exposure.
+- Deep sleep forces PMU_SLEEP_PD_MODEM off - the same rail a physical
+  power cycle removes. It is the ONLY software-triggerable true RF power
+  cycle. RTC memory and phy cal survive deep sleep, so wake cost is
+  essentially a normal boot.
+
+**Presentation is mode-selective and any mode can be hit**: promiscuous
+capture deaf to strong channels while scan and weak-channel capture stay
+healthy (the gym cf5f78 case - scan heard ch149 at -39 every epoch for 10+
+hours while capture never landed a single home 5GHz beacon); or STA-mode
+beacon death (bcn_timeout / reason 204 seconds after clean auth+assoc)
+while promiscuous capture hears the same AP's beacons fine. Modes fail
+independently because the latched state is in the analog RX path, not in
+any one driver's bookkeeping.
+
+**Firmware handles it** (build 20261231144743+): epoch-end detector
+compares the pristine-radio scan census against promiscuous capture per
+channel; divergence is wedge strikes. Confirmed wedge OR uplink failure
+triggers a 2s deep sleep instead of warm reset, blackbox event
+BB_EV_RXWEDGE is flushed to flash first. Watch `sniffer_stats_wd` and
+reset reason 5 in the metrics.
+
+**Operator rules**:
+
+- NEVER diagnose a C5 radio as hardware-dead without a true power cycle
+  (unplug, not reset) - warm resets prove nothing about RF state.
+- The `sniffer_stats_wd` metric and connfail streaks are the telemetry;
+  a wedge that keeps recurring after deep sleeps at one position means
+  the position is triggering it - move the board or treat the position
+  as a known-hostile RF environment.
+- The noise-floor metric on C5 is upstream garbage (esp-idf issue
+  IDFGH-14876, rx_ctrl noise_floor returns ~160 nonsense). Do not trust
+  noise-floor series on this platform.
 
 ## The crash taxonomy - symptom to cause
 
@@ -100,7 +145,7 @@ IP-in-1.2s, publishing normally, and has been clean since.
 |---|---|---|
 | boot dies in the publish window, rr=PANIC, no coherent backtrace, uptime at publish NEVER exceeds one cycle (~30s) | stack overflow in main task | lifetime panics counter climbing in the blackbox while brownouts stay zero. The overflow destroys the stack the backtrace prints from - absence of backtrace is itself the signature. |
 | authfail/assocfail storms on a board that was just crashing | crash aftermath, NOT power or RF | abrupt death mid-publish sends no deauth, so the AP keeps poisoned association state and mishandles the next connect. The failure persists until the AP ages the state out. NEVER diagnose power or RF on a board that is crashing - fix the crash first, then re-measure. |
-| scans perfect, auth universally unanswered, degrading over days, `phy_init` checksum failure at boot | flash corruption (see above) | erase_flash cures it in minutes; nothing else does. |
+| scans perfect, auth universally unanswered, degrading over days | scan-fine/auth-dead syndrome (see above) | erase_flash + power cycle cures it in minutes; nothing else does. NOTE: the `phy_init` checksum-failure boot log is cosmetic on healthy boards (esp-idf #14963) and is NOT part of this signature. |
 | clean console output devolving into binary garbage mid-line within a single open serial session | power rail collapse in progress | host-side baud cannot change mid-session; garbage means the chip's own clock is unstable. Compare: garbage from byte zero of a `cat` capture is a methodology artifact, not evidence (see below). |
 | `bcn_timeout` then disconnect reason=204 seconds after a perfect auth/assoc | radio power starvation OR ap-side eviction, environmental | auth+assoc completing in 100-200ms proves the link budget is fine at connect time; degradation after is sustained-load territory. |
 | board boots, enumerates, but zero console output even after 60s | parked in download mode, never booted the app | esptool sync answers instantly in download mode - use it to discriminate. cure: power cycle. |

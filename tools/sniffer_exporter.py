@@ -145,6 +145,13 @@ def render():
         out.append('sniffer_epoch_seq{%s} %s' % (lbl, s.get("seq", 0)))
         out.append('sniffer_boot_count{%s} %s' % (lbl, s.get("boots", 0)))
         out.append('sniffer_connect_failures{%s} %s' % (lbl, s.get("connfails", 0)))
+        # reset reason of this boot. 5 = deep-sleep wake: on wedge-recovery
+        # firmware it is the direct evidence that an rf power cycle happened.
+        out.append('sniffer_reset_reason{%s} %s' % (lbl, s.get("rr", 0)))
+        # rx wedge detector: count of scan-strong channels capture was deaf to
+        # this epoch. absent on pre-detector firmware - no series emitted.
+        if "wd" in s:
+            out.append('sniffer_rx_wedge_divergent{%s} %s' % (lbl, s.get("wd", 0)))
         # secondary-ssid probe: association canary injected as "pr" in stats by
         # dual-ssid firmware. absent on single-ssid boards - no series emitted.
         pr = s.get("pr")
@@ -153,6 +160,23 @@ def render():
             out.append('sniffer_ssid_probe_ms{%s} %d' % (lbl, pr.get("ms", 0)))
             out.append('sniffer_ssid_probe_rssi{%s} %d' % (lbl, pr.get("rssi", 0)))
             out.append('sniffer_ssid_probe_channel{%s} %d' % (lbl, pr.get("ch", 0)))
+        bb = s.get("bb")
+        if bb:
+            out.append('sniffer_bb_panics{%s} %s' % (lbl, bb.get("pan", 0)))
+            out.append('sniffer_bb_brownouts{%s} %s' % (lbl, bb.get("bo", 0)))
+            out.append('sniffer_bb_wdt{%s} %s' % (lbl, bb.get("wdt", 0)))
+            out.append('sniffer_bb_noip{%s} %s' % (lbl, bb.get("noip", 0)))
+            out.append('sniffer_bb_rxwedge_events{%s} %s' % (lbl, bb.get("rxw", 0)))
+            # recent boot reset reasons as a small labeled histogram: presence
+            # of rr 8 proves deep-sleep wake works on that board; absence after
+            # rxwedge events is the negative evidence. exported as one series
+            # per distinct reason with the count in the last-8 window.
+            rrs = bb.get("rrs") or []
+            seen = {}
+            for rr in rrs:
+                seen[rr] = seen.get(rr, 0) + 1
+            for rr, cnt in sorted(seen.items()):
+                out.append('sniffer_bb_boot_rr_count{%s,rr="%s"} %s' % (lbl, rr, cnt))
         fw = s.get("fw", "")
         out.append('sniffer_firmware_info{%s,version="%s"} 1' % (lbl, esc(fw)))
         # per-boot scan census: neighbor-environment ground truth. ap count

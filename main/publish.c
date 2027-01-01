@@ -1,4 +1,5 @@
 #include "esp_attr.h"
+#include "blackbox.h"
 #include "esp_rom_crc.h"
 #include <stddef.h>
 #include "capture.h"
@@ -162,6 +163,22 @@ void publish_set_scan(const void *entries, int n) {
   g_scan_n = c;
 }
 
+// detector-side read access to the census: parallel arrays, returns count.
+int publish_scan_census(uint8_t *ch_out, int8_t *rssi_out, int max) {
+  int c = g_scan_n < max ? g_scan_n : max;
+  for (int i = 0; i < c; i++) {
+    ch_out[i] = g_scan[i].ch;
+    rssi_out[i] = g_scan[i].rssi;
+  }
+  return c;
+}
+
+// wedge divergence count for stats: -1 = no data this epoch
+static int g_wedge_div = -1;
+void publish_set_wedge(int divergent) {
+  g_wedge_div = divergent;
+}
+
 void publish_set_bssid(const uint8_t bssid[6], int8_t rssi) {
   snprintf(g_bssid, sizeof(g_bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
            bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
@@ -276,6 +293,25 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
   int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"ip\":\"%s\",\"jb\":\"%s\",\"jr\":%d,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu",
                    (unsigned long) uptime_s, rr, (unsigned long) boots, (unsigned long) sniff_ms,
                    (unsigned long) ts, FW_VERSION, (unsigned long) seq, (unsigned long) connfails, g_ip, g_bssid, g_bssid_rssi, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
+  if (g_wedge_div >= 0) {
+    n += snprintf(j + n, cap - n, ",\"wd\":%d", g_wedge_div);
+  }
+  {
+    // blackbox summary: the fleet's postmortem data must live in metrics, not
+    // only on a console. lifetime counters let vmalert fire on increments;
+    // the boot-rr ring answers "what killed the last boots" remotely - rr 8
+    // entries prove deep-sleep wakes happened, their absence after rxwedge
+    // events proves the opposite.
+    uint32_t bp, bb_, bw, bn, brw;
+    blackbox_counters(&bp, &bb_, &bw, &bn, &brw);
+    uint8_t rrs[8];
+    int nrr = blackbox_boot_rrs(rrs, 8);
+    n += snprintf(j + n, cap - n, ",\"bb\":{\"pan\":%lu,\"bo\":%lu,\"wdt\":%lu,\"noip\":%lu,\"rxw\":%lu,\"rrs\":[",
+                  (unsigned long) bp, (unsigned long) bb_, (unsigned long) bw, (unsigned long) bn, (unsigned long) brw);
+    for (int i = 0; i < nrr && n < cap - 20; i++)
+      n += snprintf(j + n, cap - n, "%s%u", i ? "," : "", rrs[i]);
+    n += snprintf(j + n, cap - n, "]}");
+  }
   if (g_probe_ok >= 0) {
     n += snprintf(j + n, cap - n, ",\"pr\":{\"ok\":%d,\"ms\":%lu,\"rssi\":%d,\"ch\":%d}",
                   g_probe_ok, (unsigned long) g_probe_ms, g_probe_rssi, g_probe_ch);

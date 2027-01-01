@@ -108,6 +108,7 @@ static const char *ev_name(uint8_t t) {
     case BB_EV_CONNOK: return "connok";
     case BB_EV_PUBOK: return "pubok";
     case BB_EV_PUBFAIL: return "pubfail";
+    case BB_EV_RXWEDGE: return "rxwedge";
     default: return "?";
   }
 }
@@ -203,4 +204,31 @@ void blackbox_heartbeat(uint32_t uptime_s) {
     g.alive_up_s = uptime_s;
   }
   bb_flush();
+}
+
+// compact counters for the stats payload - blackbox data must be visible in
+// metrics, not only on a console nobody is watching.
+void blackbox_counters(uint32_t *panics, uint32_t *brownouts, uint32_t *wdt, uint32_t *noip, uint32_t *rxwedge) {
+  if (panics) *panics = g.panics;
+  if (brownouts) *brownouts = g.brownouts;
+  if (wdt) *wdt = g.wdt;
+  if (noip) *noip = g.noip;
+  if (rxwedge) {
+    uint32_t n = 0;
+    for (int i = 0; i < BB_NEV; i++)
+      if (g.ev[i].type == BB_EV_RXWEDGE) n++;
+    *rxwedge = n;
+  }
+}
+
+// last n boot reset reasons, newest first. buf filled with rr values, count returned.
+int blackbox_boot_rrs(uint8_t *buf, int n) {
+  int cnt = 0;
+  for (int i = 0; i < n && i < BB_NBOOT; i++) {
+    int idx = (int) ((g.boot_head - 1 - i + BB_NBOOT * 2) % BB_NBOOT);
+    if (!g.boots[idx].seq)
+      break;
+    buf[cnt++] = g.boots[idx].rr;
+  }
+  return cnt;
 }
