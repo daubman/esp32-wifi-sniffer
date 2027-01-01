@@ -293,9 +293,14 @@ per device and checking omada radioId for the espressif uplinks.
 
 refinements in the same deploy line: enforcement adapts - 3 consecutive
 failures shorten the window to 4s until any 5ghz success resets the
-streak. scan-based connects use ALL_CHANNEL_SCAN + BY_SIGNAL so marginal
-positions join their strongest 5ghz radio instead of first-in-scan-order
-(was converging the whole fleet onto ch100-main regardless of position).
+streak. uplink hints are seeded from the census scan (strongest home-ssid
+5ghz bssid heard each epoch), which is what actually converges the fleet:
+scan-connects under enforcement are single-attempt coin flips, but a
+census-seeded hint skips scanning entirely. POSTMORTEM: all-channel-scan
++ by-signal selection was tried and reverted within hours - passive dfs
+dwell consumed the whole enforcement window per attempt and the fleet
+fell back to 2.4. fast-scan is load-bearing; never "optimize" scan width
+in the connect path.
 
 ## probe and uplink telemetry semantics (2027-01-01 firmware)
 
