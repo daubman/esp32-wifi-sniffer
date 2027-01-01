@@ -298,6 +298,22 @@ lacks a ds-params ie - before this they exported as channel=0 junk series.
 rx attribution is proven accurate (0/4188 mismatches) so the fallback is
 exact.
 
+## probe interpretation boundary (measured 2027-01-01)
+
+the probe retry logic is confirmed working: 6041-6341ms probe successes are
+second-attempt wins that were impossible before the fix. residual failures
+after both attempts are EITHER genuine secondary-network rejection OR deep
+driver artifacts - the current telemetry cannot separate them, and adding
+failure-stage instrumentation was judged disproportionate. read probe
+failure rates as "the canary is noisy but a sustained 100% failure across
+the fleet means something real". first-day baseline post-fix: 20-100%
+success varying by board and position, no clean fleet-wide truth yet.
+
+**connms baseline**: healthy boards connect in 1580-1900ms tightly.
+ced2c8 shows occasional 5.7s slow connects - position-marginal rf in
+mechanism, the publish-age gap explanation. connms 0 means primary connect
+failed outright. the long-tail distribution accumulates naturally now.
+
 ## measurement quality truths - verified over 12h of clean fleet data
 
 **noise floor on c5 is real but boring.** the "garbage noise floor" claim was
