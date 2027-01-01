@@ -277,6 +277,20 @@ truncated by hand both hid real entries during diagnosis. when a table looks
 wrong, count entries before believing absence. the survey print now leads
 with the band summary line (total / 2.4g / 5g and per-channel counts).
 
+## uplink band architecture (2027-01-01, fw 142538+)
+
+uplink transport is C1EveryDay with 5ghz enforcement: connects run under
+WIFI_BAND_MODE_5G_ONLY for the first 12s of the uplink window, then drop
+to AUTO for the remainder, then fall back to IoT24 transport. the ladder
+means no position can go dark from band enforcement. hints cache only
+primary-ssid connects; stale 2.4ghz hints are dropped pre-attempt.
+
+rationale, measured: 2.4ghz retries hit 36% on ch6 and connect latency
+was the dominant uplink failure mode (ced2c8 mean 6s, outliers 16s).
+5ghz is empty spectrum and dfs association is smoke-test-proven in <2s.
+verify migration health by comparing sniffer_connect_ms before/after
+per device and checking omada radioId for the espressif uplinks.
+
 ## probe and uplink telemetry semantics (2027-01-01 firmware)
 
 **the ssid probe runs every 4th epoch with two genuine connect attempts.**
