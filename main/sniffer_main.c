@@ -37,7 +37,7 @@ bool publish_store_valid(void);
 int publish_store_replay(void);
 void publish_mqtt_stop(void);
 bool publish_mqtt_ready(void);
-int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails);
+int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails, uint32_t connms);
 void publish_set_scan(const void *entries, int n);
 void publish_set_bssid(const uint8_t bssid[6], int8_t rssi);
 const char *publish_device_name(void);
@@ -319,6 +319,9 @@ static int8_t g_probe_rssi = 0;
 static uint8_t g_probe_ch = 0;
 static int g_probe_reason = 0;
 
+static uint32_t g_conn_ms = 0;
+uint32_t sniffer_conn_ms(void) { return g_conn_ms; }
+
 static void probe_secondary_ssid(void) {
   g_probe_ok = false;
   g_probe_reason = 0;
@@ -329,6 +332,12 @@ static void probe_secondary_ssid(void) {
   esp_wifi_set_config(WIFI_IF_STA, &wc);
   xEventGroupClearBits(g_events, GOT_IP_BIT);
   int64_t t0 = esp_timer_get_time();
+  // retry discipline, same lesson as the primary uplink: a single connect
+  // attempt on this driver is a coin flip, so a probe without retries
+  // measures driver flakiness, not ap health. two genuine attempts inside
+  // the budget - a failure after both means the network really did not
+  // accept a client. per-attempt 3s covers scan+auth+assoc+dhcp when healthy
+  // (~2.5s measured fleet-wide) with little slack.
   esp_err_t rc = esp_wifi_connect();
   if (rc != ESP_OK) {
     g_probe_ms = 0;
@@ -337,12 +346,20 @@ static void probe_secondary_ssid(void) {
     return;
   }
   uint32_t waited = 0;
-  while (waited < 8000) {
+  uint32_t next_retry = 3000;
+  while (waited < 6500) {
     if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(200)) & GOT_IP_BIT) {
       g_probe_ok = true;
       break;
     }
     waited += 200;
+    if (!g_probe_ok && waited >= next_retry) {
+      esp_wifi_disconnect();
+      vTaskDelay(pdMS_TO_TICKS(150));
+      if (esp_wifi_connect() != ESP_OK)
+        break;
+      next_retry = waited + 3000;
+    }
   }
   g_probe_ms = (uint32_t) ((esp_timer_get_time() - t0) / 1000);
   if (g_probe_ok) {
@@ -680,6 +697,7 @@ void app_main(void) {
   g_epoch_seq++;
   bool published_ok = false;
   bool got_ip = false;
+  int64_t conn_t0 = esp_timer_get_time();
   {
     // connect-first, before anything else touches the radio. measured on
     // cf5f78: the old scan-first order burned 15s of the 28s window on a
@@ -700,6 +718,7 @@ void app_main(void) {
     }
     esp_wifi_set_config(WIFI_IF_STA, &wc);
     xEventGroupClearBits(g_events, GOT_IP_BIT);
+    conn_t0 = esp_timer_get_time();
     esp_err_t crc = esp_wifi_connect();
     if (crc != ESP_OK)
       ESP_LOGW(TAG, "esp_wifi_connect rc=%s", esp_err_to_name(crc));
@@ -740,6 +759,7 @@ void app_main(void) {
       }
     }
   }
+  g_conn_ms = got_ip ? (uint32_t) ((esp_timer_get_time() - conn_t0) / 1000) : 0;
 #ifdef WIFI_C1_SSID
   // transport failover: no ssid in this network has client isolation, so the
   // secondary carries telemetry whenever the primary cannot. only attempted
@@ -961,8 +981,12 @@ void app_main(void) {
     }
   }
 #ifdef WIFI_C1_SSID
-  probe_secondary_ssid();
-  publish_set_probe(g_probe_ok, g_probe_ms, g_probe_rssi, g_probe_ch);
+  static uint8_t __NOINIT_ATTR g_probe_epoch_mod = 0;
+  g_probe_epoch_mod = (g_probe_epoch_mod + 1) % 4;
+  if (g_probe_epoch_mod == 0) {
+    probe_secondary_ssid();
+    publish_set_probe(g_probe_ok, g_probe_ms, g_probe_rssi, g_probe_ch);
+  }
 #endif
 
   TaskHandle_t hopper = NULL;
@@ -1135,7 +1159,7 @@ void app_main(void) {
     uint32_t up_s = boot_up_s();
     time_t now = time(NULL);
     uint32_t ts = now > 1700000000 ? (uint32_t) now : 0;
-    publish_stats(up_s, (int) g_reset_reason, blackbox_boot_seq(), SNIFF_MS, ts, g_epoch_seq, g_conn_fails);
+    publish_stats(up_s, (int) g_reset_reason, blackbox_boot_seq(), SNIFF_MS, ts, g_epoch_seq, g_conn_fails, g_conn_ms);
     publish_beacons();
     publish_probes();
   }

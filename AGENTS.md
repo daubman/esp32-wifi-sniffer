@@ -277,6 +277,49 @@ truncated by hand both hid real entries during diagnosis. when a table looks
 wrong, count entries before believing absence. the survey print now leads
 with the band summary line (total / 2.4g / 5g and per-channel counts).
 
+## probe and uplink telemetry semantics (2027-01-01 firmware)
+
+**the ssid probe runs every 4th epoch with two genuine connect attempts.**
+before this it ran every epoch as a SINGLE connect attempt - measuring the
+driver coin flip, not ap acceptance (observed 8-45% success on a healthy
+network). a probe failure after both retries now means the network really
+did not accept a client. the probe result rides the NEXT boot's uplink
+payload (phase-3 serialization), so probe metrics lag one epoch.
+
+**sniffer_connect_ms is primary-connect latency**, boot radio-on to got_ip.
+zero means the primary connect failed outright. this is the measurement
+that separates position-marginal rf (slow but successful connects stretch
+epochs without incrementing connfails) from driver disease. the ced2c8/
+ced358 publish-age gaps (200-800s, zero connfails, zero crashes) were
+undiagnosable before this existed.
+
+**beacon channel labels fall back to the tuned rx channel** when the beacon
+lacks a ds-params ie - before this they exported as channel=0 junk series.
+rx attribution is proven accurate (0/4188 mismatches) so the fallback is
+exact.
+
+## measurement quality truths - verified over 12h of clean fleet data
+
+**noise floor on c5 is real but boring.** the "garbage noise floor" claim was
+itself wrong: idfgh-14876 reported raw values around 160, which is -96dbm as
+a signed 8-bit value - the field was never broken, just unsigned-misread.
+v6.1.1 reads it correctly signed. measured truth: -95/-97 invariant within
+3db over 12h on every channel. it is a thermal/non-wifi-interference floor,
+not congestion - use airtime utilization for congestion. do not trust any
+reading of noise floor as a busyness metric, and do not waste time fixing it.
+
+**dwell allocation is adequate for actionable measurement.** 5ghz channels
+get ~250ms dwell per 8s cycle (~3% duty) and yet produced stable rich census
+and utilization data for 12h. single-digit data-frame counts per epoch mean
+client-level behavior analysis is statistically starved - but no actionable
+question currently needs it. if one ever does, (1,6,11,x,x) shifting 5ghz to
+40% dwell is the lever. do not rebalance speculatively.
+
+**ofdma/11ax traffic may be structurally undercounted** on 5ghz in
+promiscuous mode. directionally correct (5ghz reads near-empty and the
+network really is near-empty) but absolute airtime figures on ax-heavy
+channels are a floor, not a ceiling.
+
 ## Frame-type invisibility trap
 
 Per-device tracked stats count DATA frames only. A device that is scanning,

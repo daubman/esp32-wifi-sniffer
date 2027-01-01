@@ -23,6 +23,16 @@ lock = threading.Lock()
 
 CAPTURE_DIR = os.environ.get("CAPTURE_DIR", "/data/captures")
 
+# per-device series expiry: everything except the liveness series
+# (last_publish_timestamp/age, online) is last-known state rendered at every
+# scrape. before 2027-01-01 it rendered FOREVER, so absence-based alerting
+# (home-ap beacon disappearance) was impossible: a dead device kept
+# publishing its final epoch's beacon table indefinitely. device series now
+# expire after this many seconds without a stats message - healthy boards
+# publish every ~60s, so 20 minutes is ~20 missed epochs, never a transient.
+# liveness series never expire: they ARE the death evidence.
+EXPIRE_S = int(os.environ.get("EXPIRE_S", "1200"))
+
 # cumulative counters: the firmware publishes per-epoch gauges that reset every
 # epoch (on c5 hardware every ~47s). time-series queries against resetting
 # gauges lose every epoch the scrape interval skips and make rate() unusable,
@@ -44,6 +54,17 @@ def counter_add(key, delta):
 # tracks ap swaps/channel moves with zero config). override via env.
 OWN_SSIDS = set(x for x in os.environ.get("OWN_SSIDS", "C1EveryDay,IoT24,7Larsen").split(",") if x)
 
+
+def fleet_mac_suffixes(snap):
+    # board macs end with the device-name hex: sniffer-ced358 -> ...ce:d3:58.
+    # collision space is 24 bits across a household - negligible.
+    sfx = set()
+    for dev in snap:
+        if dev.startswith("sniffer-"):
+            h = dev[len("sniffer-"):]
+            if len(h) == 6:
+                sfx.add(":".join((h[0:2], h[2:4], h[4:6])))
+    return sfx
 
 def own_bssids(snap):
     # union across all devices - a bssid heard by any board counts. boards
@@ -125,6 +146,7 @@ def render():
         arr = dict(arrival)
         pres = dict(presence)
     now = time.time()
+    expired = set(dev for dev, t in arr.items() if now - t > EXPIRE_S)
     ownset = own_bssids(snap)
     for dev in sorted(set(list(snap) + list(arr) + list(pres))):
         lbl = 'device="%s"' % esc(dev)
@@ -134,6 +156,8 @@ def render():
         if dev in pres:
             out.append('sniffer_online{%s} %d' % (lbl, pres[dev]))
     for dev, topics in sorted(snap.items()):
+        if dev in expired:
+            continue
         s = topics.get("stats")
         if not s:
             continue
@@ -145,6 +169,13 @@ def render():
         out.append('sniffer_epoch_seq{%s} %s' % (lbl, s.get("seq", 0)))
         out.append('sniffer_boot_count{%s} %s' % (lbl, s.get("boots", 0)))
         out.append('sniffer_connect_failures{%s} %s' % (lbl, s.get("connfails", 0)))
+        # primary-connect latency in ms - the slow-uplink measurement. zero
+        # means the primary connect failed outright (see connfails). this is
+        # what diagnoses position-marginal rf vs driver disease in the
+        # publish-age gaps: 200-800s gaps with zero connfails on ced2c8/
+        # ced358 were invisible until this existed (2027-01-01).
+        if "connms" in s:
+            out.append('sniffer_connect_ms{%s} %s' % (lbl, s.get("connms", 0)))
         # reset reason of this boot. 5 = deep-sleep wake: on wedge-recovery
         # firmware it is the direct evidence that an rf power cycle happened.
         out.append('sniffer_reset_reason{%s} %s' % (lbl, s.get("rr", 0)))
@@ -249,18 +280,22 @@ def render():
         # own_rx = a client deauthed from our ap (mostly normal departures,
         # including the fleet's own duty-cycle departures); foreign = neither
         # party ours (neighborhood churn - context, never a page).
-        cls_counts = {"own_tx": 0, "own_rx": 0, "foreign": 0}
+        fleetsfx = fleet_mac_suffixes(snap)
+        cls_counts = {"own_tx": 0, "own_rx": 0, "foreign": 0, "fleet": 0}
         # distinct victims matter more than raw frames: unicast deauths are
         # acked and retried at the mac layer, so one flapping client inflates
         # frame counts severalfold while a mass event (radio reset, band-steer
         # sweep) is what actually deserves a page. 2026-12-29: 1855 frames in
         # one epoch traced to single-digit victim counts.
-        cls_victims = {"own_tx": {}, "own_rx": {}, "foreign": {}}
+        cls_victims = {"own_tx": {}, "own_rx": {}, "foreign": {}, "fleet": {}}
         for d in s.get("dea", []):
             src = (d.get("s") or "").lower()
             tgt = (d.get("t") or "").lower()
             n = d.get("n", 0)
-            if src in ownset:
+            party_is_fleet = (tgt and any(tgt.endswith(sfx) for sfx in fleetsfx)) or (src and any(src.endswith(sfx) for sfx in fleetsfx))
+            if party_is_fleet:
+                cls = "fleet"
+            elif src in ownset:
                 cls = "own_tx"
             elif tgt in ownset:
                 cls = "own_rx"
@@ -333,6 +368,8 @@ def render():
     # any scrape interval. the per-epoch gauges above remain for instantaneous
     # state; these are for trends, totals, and alerting.
     for (dev, kind, key), val in sorted(counters.items()):
+        if dev in expired:
+            continue
         dl = 'device="%s"' % esc(dev)
         if kind.startswith("ch_"):
             cl = '%s,channel="%d"' % (dl, key)

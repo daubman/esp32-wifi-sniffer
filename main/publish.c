@@ -285,14 +285,14 @@ static int pub(const char *suffix, const char *payload, int len) {
 }
 
 // stats json: per-channel counts incl retries/rssi misc, plus liveness counters
-int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails) {
+int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails, uint32_t connms) {
   int cap = 10240;
   char *j = malloc(cap);
   if (!j)
     return -1;
-  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"ip\":\"%s\",\"jb\":\"%s\",\"jr\":%d,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu",
+  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"connms\":%lu,\"ip\":\"%s\",\"jb\":\"%s\",\"jr\":%d,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu",
                    (unsigned long) uptime_s, rr, (unsigned long) boots, (unsigned long) sniff_ms,
-                   (unsigned long) ts, FW_VERSION, (unsigned long) seq, (unsigned long) connfails, g_ip, g_bssid, g_bssid_rssi, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
+                   (unsigned long) ts, FW_VERSION, (unsigned long) seq, (unsigned long) connfails, (unsigned long) connms, g_ip, g_bssid, g_bssid_rssi, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
   if (g_wedge_div >= 0) {
     n += snprintf(j + n, cap - n, ",\"wd\":%d", g_wedge_div);
   }
@@ -463,7 +463,7 @@ int publish_beacons(void) {
     n += snprintf(j + n, cap - n,
                   "%s{\"b\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"s\":\"%s\",\"rssi\":%d,\"last\":%d,\"rxch\":%d,\"apch\":%d,\"cnt\":%lu,\"ies\":[",
                   first ? "" : ",", e->bssid[0], e->bssid[1], e->bssid[2], e->bssid[3], e->bssid[4], e->bssid[5],
-                  esc, e->rssi_max, e->rssi_last, e->rx_channel, e->ap_channel, (unsigned long) e->count);
+                  esc, e->rssi_max, e->rssi_last, e->rx_channel, e->ap_channel ? e->ap_channel : e->rx_channel, (unsigned long) e->count);
     first = false;
     for (int x = 0; x < e->ie_id_count; x++)
       n += snprintf(j + n, cap - n, "%s%d", x ? "," : "", e->ie_ids[x]);
