@@ -711,8 +711,6 @@ void app_main(void) {
     strlcpy((char *) wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
     strlcpy((char *) wc.sta.password, WIFI_PASSWORD, sizeof(wc.sta.password));
     wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-    wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-    wc.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     // uplink is 5ghz-enforced on dual-band chips: the measured 2.4ghz
     // environment (36% retry share, neighbor deauth storm) made connect
     // latency the dominant uplink failure mode, while 5ghz is empty
@@ -1000,6 +998,31 @@ void app_main(void) {
       if (recs) {
         uint16_t got = apnum;
         if (esp_wifi_scan_get_ap_records(&got, recs) == ESP_OK) {
+          // census-seeded uplink hint: the scan hears home 5ghz strongly at
+          // every position every epoch, while scan-connects under band
+          // enforcement are single-attempt coin flips. seeding the hint from
+          // census truth means next boot's enforced connect skips scanning
+          // entirely and lands in ~1.5s. this converges the fleet to 5ghz
+          // even after a forced 2.4 detour, because the census re-seeds the
+          // 5ghz hint in the same boot that detoured.
+          int8_t best5_rssi = -127;
+          uint8_t best5_bssid[6] = {0};
+          uint8_t best5_ch = 0;
+          for (int a = 0; a < got; a++) {
+            wifi_ap_record_t *r = &recs[a];
+            if (r->primary > 13 && r->rssi > best5_rssi &&
+                strncmp((char *) r->ssid, WIFI_SSID, 32) == 0) {
+              best5_rssi = r->rssi;
+              memcpy(best5_bssid, r->bssid, 6);
+              best5_ch = r->primary;
+            }
+          }
+          if (best5_ch) {
+            memcpy(g_ul_hint_bssid, best5_bssid, 6);
+            g_ul_hint_ch = best5_ch;
+            g_ul_hint_magic = UL_HINT_MAGIC;
+            ESP_LOGI(TAG, "uplink hint seeded from census: ch%d rssi%d", best5_ch, best5_rssi);
+          }
           for (int a = 0; a < got; a++) {
             wifi_ap_record_t *r = &recs[a];
             int slot = -1;
