@@ -83,6 +83,7 @@ static uint32_t __NOINIT_ATTR g_boots_no_publish = 0;
 static uint32_t __NOINIT_ATTR g_ul_hint_magic = 0;
 static uint8_t __NOINIT_ATTR g_ul_hint_bssid[6] = {0};
 static uint8_t __NOINIT_ATTR g_ul_hint_ch = 0;
+static uint32_t __NOINIT_ATTR g_enf_fail_streak = 0;
 #define UL_HINT_MAGIC 0x5548a301
 static esp_reset_reason_t g_reset_reason;
 static uint32_t __NOINIT_ATTR g_epoch_seq = 0;
@@ -710,6 +711,8 @@ void app_main(void) {
     strlcpy((char *) wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
     strlcpy((char *) wc.sta.password, WIFI_PASSWORD, sizeof(wc.sta.password));
     wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wc.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     // uplink is 5ghz-enforced on dual-band chips: the measured 2.4ghz
     // environment (36% retry share, neighbor deauth storm) made connect
     // latency the dominant uplink failure mode, while 5ghz is empty
@@ -723,6 +726,9 @@ void app_main(void) {
 #else
     bool band_enforced = false;
 #endif
+    const uint32_t enforce_ms = (g_enf_fail_streak >= 3) ? 4000 : 12000;
+    if (g_enf_fail_streak >= 3)
+      ESP_LOGW(TAG, "5ghz enforcement shortened to 4s (streak %lu)", (unsigned long) g_enf_fail_streak);
     bool hinted = (g_ul_hint_magic == UL_HINT_MAGIC && g_ul_hint_ch);
     if (hinted && g_ul_hint_ch <= 13) {
       // a 2.4ghz hint is useless under band enforcement - drop it now
@@ -749,6 +755,10 @@ void app_main(void) {
       if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & GOT_IP_BIT) {
         got_ip = true;
         uplink_primary = true;
+        if (band_enforced && g_enf_fail_streak) {
+          g_enf_fail_streak = 0;
+          ESP_LOGI(TAG, "5ghz connect succeeded, enforcement streak reset");
+        }
         break;
       }
       waited += 500;
@@ -756,11 +766,14 @@ void app_main(void) {
       // (3 genuine 5ghz attempts), then the restriction drops so the rest of
       // the window can land the primary ssid on 2.4ghz where that is the
       // only band that reaches. positions with no 5ghz coverage pay 12s of
-      // the 28s budget once per boot, never darkness.
-      if (!got_ip && band_enforced && waited >= 12000) {
+      // the 28s budget once per boot, never darkness. positions that fail
+      // enforcement repeatedly adapt the window down (see enforce_ms).
+      if (!got_ip && band_enforced && waited >= enforce_ms) {
         band_enforced = false;
+        g_enf_fail_streak++;
         esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
-        ESP_LOGW(TAG, "no 5ghz connect in 12s, dropping band enforcement");
+        ESP_LOGW(TAG, "no 5ghz connect in %lums, dropping band enforcement (streak %lu)",
+                 (unsigned long) waited, (unsigned long) g_enf_fail_streak);
       }
       if (waited >= next_retry) {
         // a hinted attempt that fails fast probably means the ap moved or
