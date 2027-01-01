@@ -312,7 +312,7 @@ static void promiscuous_on(void) {
 // the wedge/auth-death diseases - per-ssid association health as a time
 // series, on the network the sniffer does not depend on for transport.
 // cost is ~2s when healthy, capped at 8s when the probe network is unwell.
-#ifdef WIFI_C1_SSID
+#ifdef WIFI_FALLBACK_SSID
 static bool g_probe_ok = false;
 static uint32_t g_probe_ms = 0;
 static int8_t g_probe_rssi = 0;
@@ -326,8 +326,8 @@ static void probe_secondary_ssid(void) {
   g_probe_ok = false;
   g_probe_reason = 0;
   wifi_config_t wc = {0};
-  strlcpy((char *) wc.sta.ssid, WIFI_C1_SSID, sizeof(wc.sta.ssid));
-  strlcpy((char *) wc.sta.password, WIFI_C1_PASSWORD, sizeof(wc.sta.password));
+  strlcpy((char *) wc.sta.ssid, WIFI_FALLBACK_SSID, sizeof(wc.sta.ssid));
+  strlcpy((char *) wc.sta.password, WIFI_FALLBACK_PASSWORD, sizeof(wc.sta.password));
   wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
   esp_wifi_set_config(WIFI_IF_STA, &wc);
   xEventGroupClearBits(g_events, GOT_IP_BIT);
@@ -372,7 +372,7 @@ static void probe_secondary_ssid(void) {
   esp_wifi_disconnect();
   vTaskDelay(pdMS_TO_TICKS(300));  // let the deauth land before reconfiguring
   xEventGroupClearBits(g_events, GOT_IP_BIT);
-  ESP_LOGI(TAG, "probe %s: %s %lums ch%d rssi%d", WIFI_C1_SSID,
+  ESP_LOGI(TAG, "probe %s: %s %lums ch%d rssi%d", WIFI_FALLBACK_SSID,
            g_probe_ok ? "ok" : "FAIL", (unsigned long) g_probe_ms, g_probe_ch, g_probe_rssi);
 }
 #endif
@@ -697,6 +697,7 @@ void app_main(void) {
   g_epoch_seq++;
   bool published_ok = false;
   bool got_ip = false;
+  bool uplink_primary = false;
   int64_t conn_t0 = esp_timer_get_time();
   {
     // connect-first, before anything else touches the radio. measured on
@@ -709,7 +710,26 @@ void app_main(void) {
     strlcpy((char *) wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
     strlcpy((char *) wc.sta.password, WIFI_PASSWORD, sizeof(wc.sta.password));
     wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    // uplink is 5ghz-enforced on dual-band chips: the measured 2.4ghz
+    // environment (36% retry share, neighbor deauth storm) made connect
+    // latency the dominant uplink failure mode, while 5ghz is empty
+    // spectrum. the capture phase sets WIFI_BAND_MODE_AUTO when it starts,
+    // so this costs capture nothing. if no 5ghz connect lands inside the
+    // enforcement window the ladder drops to AUTO below, then to the
+    // fallback ssid - a board can never go dark from band enforcement alone.
+#ifdef CONFIG_SOC_WIFI_SUPPORT_5G
+    esp_wifi_set_band_mode(WIFI_BAND_MODE_5G_ONLY);
+    bool band_enforced = true;
+#else
+    bool band_enforced = false;
+#endif
     bool hinted = (g_ul_hint_magic == UL_HINT_MAGIC && g_ul_hint_ch);
+    if (hinted && g_ul_hint_ch <= 13) {
+      // a 2.4ghz hint is useless under band enforcement - drop it now
+      // rather than burning a guaranteed-fail attempt on it.
+      hinted = false;
+      g_ul_hint_magic = 0;
+    }
     if (hinted) {
       memcpy(wc.sta.bssid, g_ul_hint_bssid, 6);
       wc.sta.bssid_set = true;
@@ -728,9 +748,20 @@ void app_main(void) {
     while (waited < UPLINK_MAX_MS) {
       if (xEventGroupWaitBits(g_events, GOT_IP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & GOT_IP_BIT) {
         got_ip = true;
+        uplink_primary = true;
         break;
       }
       waited += 500;
+      // band ladder rung 2: enforcement gets the first 12s of the window
+      // (3 genuine 5ghz attempts), then the restriction drops so the rest of
+      // the window can land the primary ssid on 2.4ghz where that is the
+      // only band that reaches. positions with no 5ghz coverage pay 12s of
+      // the 28s budget once per boot, never darkness.
+      if (!got_ip && band_enforced && waited >= 12000) {
+        band_enforced = false;
+        esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+        ESP_LOGW(TAG, "no 5ghz connect in 12s, dropping band enforcement");
+      }
       if (waited >= next_retry) {
         // a hinted attempt that fails fast probably means the ap moved or
         // the hint went stale: drop it so retries scan. unhinted failures
@@ -760,16 +791,17 @@ void app_main(void) {
     }
   }
   g_conn_ms = got_ip ? (uint32_t) ((esp_timer_get_time() - conn_t0) / 1000) : 0;
-#ifdef WIFI_C1_SSID
+#ifdef WIFI_FALLBACK_SSID
   // transport failover: no ssid in this network has client isolation, so the
   // secondary carries telemetry whenever the primary cannot. only attempted
   // when the probe proved the secondary is associable at all.
   if (!got_ip) {
-    ESP_LOGW(TAG, "primary ssid failed, falling back to %s for transport", WIFI_C1_SSID);
+    ESP_LOGW(TAG, "primary ssid failed, falling back to %s for transport", WIFI_FALLBACK_SSID);
     wifi_config_t wc = {0};
-    strlcpy((char *) wc.sta.ssid, WIFI_C1_SSID, sizeof(wc.sta.ssid));
-    strlcpy((char *) wc.sta.password, WIFI_C1_PASSWORD, sizeof(wc.sta.password));
+    strlcpy((char *) wc.sta.ssid, WIFI_FALLBACK_SSID, sizeof(wc.sta.ssid));
+    strlcpy((char *) wc.sta.password, WIFI_FALLBACK_PASSWORD, sizeof(wc.sta.password));
     wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
     esp_wifi_set_config(WIFI_IF_STA, &wc);
     xEventGroupClearBits(g_events, GOT_IP_BIT);
     esp_wifi_connect();
@@ -789,12 +821,16 @@ void app_main(void) {
       wifi_ap_record_t ap;
       if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         blackbox_event(BB_EV_CONNOK, 0, (int8_t) ap.rssi, (uint8_t) ap.primary);
-        memcpy(g_ul_hint_bssid, ap.bssid, 6);
-        g_ul_hint_ch = (uint8_t) ap.primary;
-        g_ul_hint_magic = UL_HINT_MAGIC;
-        ESP_LOGI(TAG, "got ip via %02x:%02x:%02x:%02x:%02x:%02x ch%d rssi%d",
+        if (uplink_primary) {
+          memcpy(g_ul_hint_bssid, ap.bssid, 6);
+          g_ul_hint_ch = (uint8_t) ap.primary;
+          g_ul_hint_magic = UL_HINT_MAGIC;
+        } else {
+          g_ul_hint_magic = 0;
+        }
+        ESP_LOGI(TAG, "got ip via %02x:%02x:%02x:%02x:%02x:%02x ch%d rssi%d%s",
                  ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
-                 ap.primary, ap.rssi);
+                 ap.primary, ap.rssi, uplink_primary ? "" : " (fallback, hint not cached)");
       } else {
         blackbox_event(BB_EV_CONNOK, 0, 0, 0);
       }
@@ -980,7 +1016,7 @@ void app_main(void) {
       }
     }
   }
-#ifdef WIFI_C1_SSID
+#ifdef WIFI_FALLBACK_SSID
   static uint8_t __NOINIT_ATTR g_probe_epoch_mod = 0;
   g_probe_epoch_mod = (g_probe_epoch_mod + 1) % 4;
   if (g_probe_epoch_mod == 0) {

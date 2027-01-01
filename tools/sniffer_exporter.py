@@ -308,10 +308,14 @@ def render():
             out.append('sniffer_deauth_attr_frames{%s,class="%s"} %d' % (lbl, cls, cnt))
         for cls in sorted(cls_victims):
             out.append('sniffer_deauth_attr_victims{%s,class="%s"} %d' % (lbl, cls, len(cls_victims[cls])))
-            # per-victim detail for own classes only - foreign victim churn is
-            # random neighbor noise, not worth the cardinality.
-            if cls != "foreign":
-                for vic, n in sorted(cls_victims[cls].items()):
+            # per-victim detail: own classes always; foreign only above the
+            # flood threshold. everyday foreign churn is random neighbor noise
+            # not worth the cardinality, but a persistent foreign flood (the
+            # ch1 storm measured 2027-01-01: 5-15k frames/h concentrated on
+            # 1-2 victims) is exactly the case where identity matters, and
+            # flooding victims are high-count by definition.
+            for vic, n in sorted(cls_victims[cls].items()):
+                if cls != "foreign" or n >= 10:
                     out.append('sniffer_deauth_victim_frames{%s,class="%s",victim="%s"} %d' % (lbl, cls, esc(vic), n))
         # reason-code histogram per victim - the mechanism discriminator.
         # reason 4 = ap inactivity eviction; 7 = class-3 frame from a
