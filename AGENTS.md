@@ -291,6 +291,23 @@ was the dominant uplink failure mode (ced2c8 mean 6s, outliers 16s).
 verify migration health by comparing sniffer_connect_ms before/after
 per device and checking omada radioId for the espressif uplinks.
 
+outcome, verified 2027-01-01 on fw 152648: connms uniform 1.7-1.95s
+fleet-wide with zero outliers in 40min windows (ced2c8 was mean 6s/peak
+16.4s). joins are position-correct - cbdf00 on 5g-gym at -32, boards near
+the upstairs ap on 5g-upst, fringe positions on 5g-main. marginal
+positions (ced2c8 at -68 on either band) oscillate bands but hold connms
+either way - that is the design working: 5ghz-purity was never the goal,
+reliable fast uplinks were.
+
+operational check: `sniffer_joined_ap_rssi` carries the uplink bssid as a
+label. home-radio last-octet mapping: :51 ch100-main, :f1 ch132-upstairs,
+:dc ch149-gym are the 5ghz radios; :50/:f0/:db the same ap's 2.4ghz radio.
+derived bssids flip locally-administered bits in the FIRST octet only, so
+the last octet still identifies the radio. one series per (device, bssid)
+means transitions leave overlapping series inside the expiry window -
+the freshest one is truth, or check omada radioId for the espressif mac
+during an uplink window.
+
 refinements in the same deploy line: enforcement adapts - 3 consecutive
 failures shorten the window to 4s until any 5ghz success resets the
 streak. uplink hints are seeded from the census scan (strongest home-ssid
