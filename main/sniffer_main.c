@@ -4,6 +4,7 @@
 // path - esp-idf 9064/19550). sniff window: driver up, no connection, free
 // channel hopping. uplink window: connect, publish, disconnect.
 #include <string.h>
+#include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -85,7 +86,21 @@ static uint8_t __NOINIT_ATTR g_ul_hint_ch = 0;
 #define UL_HINT_MAGIC 0x5548a301
 static esp_reset_reason_t g_reset_reason;
 static uint32_t __NOINIT_ATTR g_epoch_seq = 0;
-static uint32_t __NOINIT_ATTR g_wedge_strikes = 0;
+static uint32_t __NOINIT_ATTR g_wedge_strikes = 0;  // max per-channel strike count, for compat/logging
+// per-channel consecutive-divergence strikes. a scalar counter is washout-prone:
+// healthy 2.4ghz channels are almost always verdict-eligible, so capture
+// "agreement" on ch1/6/11 reset the strikes of a continuously wedged 5ghz
+// channel every other epoch and confirmation never fired. measured on cf5f78
+// 2026-12-31: zero home-5ghz capture for hours while verdicts alternated
+// suspect/cleared. eligibility and divergence are per-channel facts; strikes
+// must be too.
+static uint8_t __NOINIT_ATTR g_wedge_strikes_ch[MAX_CHANNEL + 2] = {0};
+// recovery escalation ladder state. RTC slow memory: survives deep sleep
+// (rung 2's mechanism) but resets on true power cycle - exactly right, since
+// power cycle is the one proven cure and a power-cycled board should climb
+// the ladder fresh if it re-wedges. rungs: 0=untried, 1=reinit done,
+// 2=phy-cal erase done, 3=deinit+deep sleep done, 4=exhausted (alert only).
+static RTC_DATA_ATTR uint8_t g_recovery_rung = 0;
 
 // boot-relative uptime in seconds. the esp32-s3 systimer freewheels across
 // software resets (panic, esp_restart, en-pin), so tick-derived "uptime" is
@@ -129,6 +144,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     wifi_event_sta_scan_done_t *d = (wifi_event_sta_scan_done_t *) data;
     ESP_LOGI(TAG, "scan done: %u aps", d->number);
   }
+}
+
+void capture_mismatch_log(uint8_t rxctrl, uint8_t tuned, int8_t r, const uint8_t *b) {
+  ESP_LOGW(TAG, "bcn rxch mismatch: rxctrl ch%d tuned ch%d rssi%d bssid %02x:%02x", rxctrl, tuned, r, b[4], b[5]);
 }
 
 // hop pattern. s3: sweep all 2.4ghz channels - overlap capture matters there.
@@ -189,6 +208,29 @@ static int build_ch5_slots(uint8_t out[HOP_GROUPS]) {
     if (g_ch5_ema[idx[i]] > 0.5f)
       cand[ncand++] = idx[i];
   }
+  // scan-strong force-include: a channel the census hears at -65dbm or better
+  // always earns dwell even with zero capture activity. without this the
+  // wedge is self-concealing - capture inactivity decays the ema, the channel
+  // evicts from the slot list, and the detector can never verdict it again.
+  {
+    uint8_t scan_ch[64];
+    int8_t scan_rssi[64];
+    int nscan = publish_scan_census(scan_ch, scan_rssi, 64);
+    for (int i = 0; i < nscan && ncand < 6; i++) {
+      if (scan_rssi[i] < -65)
+        continue;
+      int uidx = -1;
+      for (int u = 0; u < N5G; u++)
+        if (CH5_UNIVERSE[u] == scan_ch[i]) { uidx = u; break; }
+      if (uidx < 0)
+        continue;
+      bool have = false;
+      for (int k = 0; k < ncand; k++)
+        if (cand[k] == uidx) { have = true; break; }
+      if (!have)
+        cand[ncand++] = uidx;
+    }
+  }
   int pos = 0;
   // floor: one slot per candidate
   for (int i = 0; i < ncand && pos < HOP_GROUPS - 1; i++)
@@ -239,6 +281,7 @@ static void hop_task(void *arg) {
 #else
     uint8_t ch = HOP_PATTERN[idx % HOP_PATTERN_LEN];
 #endif
+    capture_set_tuned(ch);
     esp_err_t rc = esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
     if (rc != ESP_OK) {
       if (ch > 14) fail5++; else fail24++;
@@ -502,13 +545,28 @@ static uint32_t g_stay_until_s = 0;             // absolute uptime-seconds deadl
 #define WEDGE_SCAN_STRONG_DBM (-65)
 #define WEDGE_MIN_DWELL_MS 400
 #define WEDGE_STRIKES_TRIGGER 2
+// 0 = alert-only fleet posture, 1 = bench escalation experiment
+#define WEDGE_RECOVERY_LADDER 0
+// returns -1 when no channel was verdict-eligible this epoch (scan census
+// weak or empty, or dwell insufficient everywhere) - a no-verdict epoch must
+// be neutral to the strike counter, because the scan census itself is flaky
+// on exactly the channels that matter and resetting strikes on those epochs
+// means a persistent wedge almost never reaches the trigger. measured on
+// cf5f78 2026-12-31: persistent capture deafness on home 5ghz across hours,
+// strikes alternating with spurious "cleared" verdicts, never confirming.
+// returns the worst per-channel strike count after folding this epoch's
+// verdicts into the per-channel counters; -1 when no channel was
+// verdict-eligible at all. strike reset is also per-channel: a channel
+// verdict-eligible and heard resets only its own counter.
 static int wedge_divergent_count(int8_t *strongest_rssi, uint8_t *strongest_ch) {
   uint8_t scan_ch[64];
   int8_t scan_rssi[64];
   int nscan = publish_scan_census(scan_ch, scan_rssi, 64);
-  int divergent = 0;
+  int worst_strikes = -1;
+  int worst_div = 0;
   *strongest_rssi = -127;
   *strongest_ch = 0;
+  bool any_eligible = false;
   for (int i = 0; i < nscan; i++) {
     uint8_t ch = scan_ch[i];
     if (ch < 1 || ch > MAX_CHANNEL)
@@ -517,22 +575,28 @@ static int wedge_divergent_count(int8_t *strongest_rssi, uint8_t *strongest_ch) 
       continue;
     if (g_cap.dwell_ms[ch] < WEDGE_MIN_DWELL_MS)
       continue;  // insufficient capture opportunity this epoch - no verdict
-    bool heard = false;
-    for (int b = 0; b < MAX_BEACONS; b++) {
-      if (g_cap.beacons[b].used && g_cap.beacons[b].rx_channel == ch) {
-        heard = true;
-        break;
+    any_eligible = true;
+    bool heard = (g_cap.beacon_ch_bits[ch >> 5] & (1u << (ch & 31))) != 0;
+    ESP_LOGW(TAG, "  verdict input: ch%d scan %ddbm dwell %lums heard %d",
+             ch, scan_rssi[i], (unsigned long) g_cap.dwell_ms[ch], (int) heard);
+    if (heard) {
+      g_wedge_strikes_ch[ch] = 0;
+    } else {
+      g_wedge_strikes_ch[ch]++;
+      worst_div++;
+      if ((int) g_wedge_strikes_ch[ch] > worst_strikes) {
+        worst_strikes = g_wedge_strikes_ch[ch];
       }
-    }
-    if (!heard) {
-      divergent++;
       if (scan_rssi[i] > *strongest_rssi) {
         *strongest_rssi = scan_rssi[i];
         *strongest_ch = ch;
       }
     }
   }
-  return divergent;
+  if (!any_eligible)
+    return -1;
+  g_wedge_strikes = worst_strikes > 0 ? (uint32_t) worst_strikes : 0;
+  return worst_div;
 }
 
 
@@ -956,6 +1020,34 @@ void app_main(void) {
            (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.drops,
            (unsigned long) esp_get_free_heap_size(), (unsigned long) esp_get_minimum_free_heap_size());
   {
+    // band summary instead of a first-10 truncated print - the cap hid
+    // exactly the entries that mattered and cost an evening of wedge
+    // misdiagnosis. per-channel presence is what the detector consumes.
+    int used = 0, n24 = 0, n5 = 0;
+    int chcount[MAX_CHANNEL + 2];
+    memset(chcount, 0, sizeof(chcount));
+    for (int i = 0; i < MAX_BEACONS; i++) {
+      beacon_entry_t *e = &g_cap.beacons[i];
+      if (!e->used)
+        continue;
+      used++;
+      chcount[e->rx_channel]++;
+      if (e->rx_channel > 14)
+        n5++;
+      else if (e->rx_channel >= 1)
+        n24++;
+    }
+    ESP_LOGI(TAG, "  survey: %d entries (%d at 2.4g, %d at 5g)", used, n24, n5);
+    if (!used)
+      ESP_LOGW(TAG, "  survey: beacon table EMPTY");
+    else {
+      char line[160];
+      int n = snprintf(line, sizeof(line), "  chans:");
+      for (int ch = 1; ch <= MAX_CHANNEL && n < (int) sizeof(line) - 8; ch++)
+        if (chcount[ch])
+          n += snprintf(line + n, sizeof(line) - n, " %d:%d", ch, chcount[ch]);
+      ESP_LOGI(TAG, "%s", line);
+    }
     int shown = 0;
     for (int i = 0; i < MAX_BEACONS && shown < 10; i++) {
       beacon_entry_t *e = &g_cap.beacons[i];
@@ -964,8 +1056,7 @@ void app_main(void) {
       ESP_LOGI(TAG, "  survey: '%s' ch%d rssi%d cnt%lu", e->ssid, e->rx_channel, e->rssi_max, (unsigned long) e->count);
       shown++;
     }
-    if (!shown)
-      ESP_LOGW(TAG, "  survey: beacon table EMPTY");
+    ESP_LOGW(TAG, "  bcn rxch: %lu of %lu mismatched", (unsigned long) g_cap.bcn_rxch_mismatch, (unsigned long) g_cap.bcn_rxch_tot);
   }
 
   // capture flush: frames cannot survive the epoch-end reboot, so they publish
@@ -1032,13 +1123,13 @@ void app_main(void) {
   int wedge_div = wedge_divergent_count(&wedge_rssi, &wedge_ch);
   publish_set_wedge(wedge_div);
   if (wedge_div > 0) {
-    g_wedge_strikes++;
-    ESP_LOGW(TAG, "rx wedge suspect: %d divergent channels (strongest ch%d at %ddBm), strike %lu",
-             wedge_div, wedge_ch, wedge_rssi, (unsigned long) g_wedge_strikes);
-  } else if (g_wedge_strikes) {
-    ESP_LOGI(TAG, "rx wedge cleared: capture agrees with scan census");
-    g_wedge_strikes = 0;
-  }
+    ESP_LOGW(TAG, "rx wedge suspect: %d divergent channels (strongest ch%d at %ddBm), worst strike %lu, rung %d",
+             wedge_div, wedge_ch, wedge_rssi, (unsigned long) g_wedge_strikes, (int) g_recovery_rung);
+  } else if (wedge_div == 0) {
+    ESP_LOGI(TAG, "rx wedge verdict: capture agrees with scan census this epoch");
+    if (g_recovery_rung)
+      g_recovery_rung = 0;
+  }  // wedge_div == -1: no verdict this epoch, per-channel strikes unchanged
   publish_record_begin();
   {
     uint32_t up_s = boot_up_s();
@@ -1102,7 +1193,7 @@ void app_main(void) {
     rf_cause = (uint8_t) wedge_div;
     rf_rssi = wedge_rssi;
     rf_ch = wedge_ch;
-    ESP_LOGW(TAG, "rx wedge confirmed - entering deep sleep rf power cycle");
+    ESP_LOGW(TAG, "rx wedge confirmed - attempting rf reinit power cycle");
   }
   // note: uplink failure deliberately does NOT trigger deep sleep. measured
   // on cf5f78 2026-12-31: the sta-mode failure is not latched rf state
@@ -1112,9 +1203,53 @@ void app_main(void) {
   if (rf_suspect) {
     blackbox_event(BB_EV_RXWEDGE, rf_cause, rf_rssi, rf_ch);
     blackbox_flush();
-    esp_wifi_stop();
-    esp_sleep_enable_timer_wakeup(2000000);
-    esp_deep_sleep_start();
+    memset(g_wedge_strikes_ch, 0, sizeof(g_wedge_strikes_ch));
+    g_wedge_strikes = 0;
+    // escalation ladder - each rung tests a different cure mechanism against
+    // the live wedge, and the blackbox rung record makes the cure
+    // attributable when capture recovers. measured facts so far (cf5f78 desk,
+    // 2026-12-31): warm restart no cure, deep sleep no cure (modem digital
+    // domain DOES power down in deep sleep on c5 - so the wedge is not modem
+    // digital state; rf afe analog is never powered down by any sleep config).
+#if !WEDGE_RECOVERY_LADDER
+    // fleet posture: detect and alert only. every rung costs capture data
+    // (reboots, store-wiping deep sleep) and none has proven benefit under
+    // accurate measurement yet - the bench ladder experiment decides whether
+    // any of this ever turns on fleet-wide.
+    if (0) {
+#else
+    if (g_recovery_rung == 0) {
+#endif
+      g_recovery_rung = 1;
+      ESP_LOGW(TAG, "wedge recovery rung 1: driver deinit+init cycle");
+      esp_wifi_stop();
+      esp_err_t dr = esp_wifi_deinit();
+      vTaskDelay(pdMS_TO_TICKS(200));
+      wifi_init_config_t rcfg = WIFI_INIT_CONFIG_DEFAULT();
+      esp_err_t ir = esp_wifi_init(&rcfg);
+      esp_wifi_set_mode(WIFI_MODE_STA);
+      esp_wifi_set_storage(WIFI_STORAGE_RAM);
+      esp_err_t sr = esp_wifi_start();
+      ESP_LOGW(TAG, "rf reinit cycle: deinit=%s init=%s start=%s",
+               esp_err_to_name(dr), esp_err_to_name(ir), esp_err_to_name(sr));
+      vTaskDelay(pdMS_TO_TICKS(500));
+    } else if (g_recovery_rung == 1) {
+      g_recovery_rung = 2;
+      ESP_LOGW(TAG, "wedge recovery rung 2: erase phy cal data");
+      const esp_partition_t *phy = esp_partition_find_first(
+          ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_PHY, NULL);
+      if (phy)
+        esp_partition_erase_range(phy, 0, phy->size);
+    } else if (g_recovery_rung == 2) {
+      g_recovery_rung = 3;
+      ESP_LOGW(TAG, "wedge recovery rung 3: deinit then deep sleep");
+      esp_wifi_stop();
+      esp_wifi_deinit();
+      esp_sleep_enable_timer_wakeup(3000000);
+      esp_deep_sleep_start();
+    } else {
+      ESP_LOGW(TAG, "wedge recovery exhausted - alert only, capture continues degraded");
+    }
   }
   esp_restart();
 }

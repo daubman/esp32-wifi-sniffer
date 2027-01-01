@@ -242,6 +242,41 @@ all stay green. Signature, in detection order:
 Fix: reboot the AP. Joins resume within minutes. If it recurs, suspect AP
 firmware and update before rebooting.
 
+## Measured traps, 2026-12-31 - a full night of false-positive wedge hunting
+
+these cost hours each. read before trusting any wedge diagnosis.
+
+**the otadata serial-flash trap.** once a board has consumed one OTA update,
+the bootloader runs the ota partition forever after, and serial flashing the
+factory partition at 0x10000 is a silent no-op - esptool verifies the write
+and the board keeps booting the ota image. every flash after a fleet rollout
+must erase-region 0xd000 0x2000 (otadata) first, or you are not testing the
+code you think you are. worst part: the failure is invisible unless you
+change a log string - always include a visible marker in experimental builds.
+
+**beacon-table saturation manufactures wedge evidence.** MAX_BEACONS=48 fills
+within seconds in a dense neighborhood because 2.4ghz neighbors flood in
+continuously while 5ghz dwell slots are interleaved 1-in-4. first-come
+no-eviction insertion meant home 5ghz beacons structurally lost the race most
+epochs - and the old table-based wedge detector read exactly that as scan-vs-
+capture divergence. a night of strikes, deep sleeps, and recovery experiments
+traced to instrumentation, not rf. the detector now measures beacon arrival
+directly (per-channel bitmask set in the frame handler, independent of table
+state), tracks strikes per-channel with no-verdict neutrality, and the table
+evicts weakest-rssi when full. frames-per-channel metrics are similarly
+confounded: adaptive dwell evicts inactive channels, so frames=0 can mean
+dwell=0, not deafness. scan-strong channels are now force-included in the hop
+slots so detection cannot self-conceal.
+
+**rx_ctrl.channel is accurate on c5.** measured 0/4188 beacon mismatches
+against the tuned hop channel. do not go down the attribution-bug hole. the
+ch0 entries in exports come from rare mid-hop frames, nothing more.
+
+**the console survey print capped at first-10 entries** and export queries
+truncated by hand both hid real entries during diagnosis. when a table looks
+wrong, count entries before believing absence. the survey print now leads
+with the band summary line (total / 2.4g / 5g and per-channel counts).
+
 ## Frame-type invisibility trap
 
 Per-device tracked stats count DATA frames only. A device that is scanning,

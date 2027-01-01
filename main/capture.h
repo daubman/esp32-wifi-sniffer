@@ -135,6 +135,14 @@ typedef struct {
   deauth_entry_t deauths_attr[MAX_DEAUTH];
   csa_entry_t csas[MAX_CSA];
   beacon_entry_t beacons[MAX_BEACONS];
+  // per-channel beacon-seen bits, set in the frame handler before any table
+  // decision. the wedge detector reads this, not the table: the table caps
+  // at MAX_BEACONS with no eviction, and in dense neighborhoods it saturates
+  // - entries dropped for capacity then masquerade as capture deafness.
+  // channel index up to MAX_CHANNEL (177+) needs 8 words.
+  uint32_t beacon_ch_bits[8];
+  uint32_t bcn_rxch_tot;
+  uint32_t bcn_rxch_mismatch;
   probe_entry_t probes[MAX_PROBES];
 } capture_t;
 
@@ -175,3 +183,5 @@ const cap_frame_t *capture_frames(void);
 void capture_mode_reset(void);
 void capture_mode_stop(void);
 bool capture_mode_active(void);
+
+void capture_set_tuned(uint8_t ch);

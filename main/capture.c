@@ -148,6 +148,16 @@ static void record_csa(const uint8_t *bssid, uint8_t from_ch, uint8_t to_ch, uin
   e->seen++;
 }
 
+// the channel the radio is actually tuned to, maintained by the hop task.
+// rx_ctrl.channel is untrustworthy on c5 5ghz (zero or wrong values observed
+// in exported data - 5ghz ssids surfacing with channel 0), so the tuned
+// channel is the authoritative attribution for frames whose rx_ctrl channel
+// is invalid, and the mismatch rate between the two is itself diagnostic.
+static volatile uint8_t g_tuned_ch = 0;
+void capture_set_tuned(uint8_t ch) {
+  g_tuned_ch = ch;
+}
+
 // beacon / probe-response: parse tagged params, track per bssid
 static void handle_beacon(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_t rssi) {
   const uint8_t *frame = pkt->payload;
@@ -158,6 +168,16 @@ static void handle_beacon(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_
   const uint8_t *bssid = frame + 16;
   const uint8_t *ies = frame + 36;
   int ies_len = len - 36;
+  g_cap.beacon_ch_bits[rxch >> 5] |= (1u << (rxch & 31));
+  // diagnostic: rx_ctrl channel vs tuned channel agreement on beacons.
+  g_cap.bcn_rxch_tot++;
+  if (pkt->rx_ctrl.channel != g_tuned_ch) {
+    g_cap.bcn_rxch_mismatch++;
+    if (g_cap.bcn_rxch_mismatch <= 12) {
+      extern void capture_mismatch_log(uint8_t rxctrl, uint8_t tuned, int8_t r, const uint8_t *b);
+      capture_mismatch_log(pkt->rx_ctrl.channel, g_tuned_ch, rssi, bssid);
+    }
+  }
 
   beacon_entry_t *e = NULL;
   beacon_entry_t *free_slot = NULL;
@@ -171,8 +191,28 @@ static void handle_beacon(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_
   }
   if (e == NULL) {
     if (free_slot == NULL) {
-      g_cap.drops++;
-      return;
+      // table full: evict the weakest entry rather than dropping the new
+      // arrival. measured on cf5f78 2026-12-31: the table saturates within
+      // seconds in a dense neighborhood (29 2.4ghz entries flooding in before
+      // the first interleaved 5ghz dwell slot lands), and first-come
+      // no-eviction meant 5ghz home beacons structurally lost the table race
+      // every epoch - read as wedge divergence by the old table-based
+      // detector, the root of a night of false-positive strikes. weakest-rssi
+      // eviction keeps the strong entries that matter for wedge detection and
+      // network analysis while cold weak churn cycles through.
+      int weakest = -1;
+      int8_t worst = 0;
+      for (int i = 0; i < MAX_BEACONS; i++) {
+        if (g_cap.beacons[i].used && g_cap.beacons[i].rssi_max < worst) {
+          worst = g_cap.beacons[i].rssi_max;
+          weakest = i;
+        }
+      }
+      if (weakest < 0 || rssi <= worst) {
+        g_cap.drops++;
+        return;
+      }
+      free_slot = &g_cap.beacons[weakest];
     }
     e = free_slot;
     memset(e, 0, sizeof(*e));
@@ -486,6 +526,8 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     return;
   const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *) buf;
   uint8_t rxch = pkt->rx_ctrl.channel;
+  if ((rxch < 1 || rxch > MAX_CHANNEL) && g_tuned_ch)
+    rxch = g_tuned_ch;
   if (rxch < 1 || rxch > MAX_CHANNEL)
     rxch = 0;
   int8_t rssi = pkt->rx_ctrl.rssi;
