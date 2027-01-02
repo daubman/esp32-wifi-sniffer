@@ -18,10 +18,14 @@ THERE on any physical move, here on firmware/state truth.
 - All five live boards uplink on 5GHz radios with position-correct AP
   diversity (gym board on 5G-gym ch149 at -32, upstairs-adjacent on
   5G-upst ch132, fringe on 5G-main ch100).
-- cf585c (window-fan position): DARK since 19:29 ET 2027-01-01.
+- cf585c (window-fan position): DARK since 19:29:56 EST 2027-01-01.
   Power-event signature - zero panic/brownout/wdt counters, publish
-  stream simply stops. SnifferStale fired correctly (first true positive
-  of the redesigned alert pipeline). PHYSICAL RETRIEVAL/REFLASH PENDING.
+  stream simply stops. Verified 2027-01-02: all four
+  `light-bwee-livingroom-fan-window-1..4` bulbs in the same window-fan
+  fixture went offline at the exact same timestamp (15.0h ago), indicating
+  the wall switch or circuit was turned off. Check switch/power before
+  pulling or reflashing. SnifferStale fired correctly (first true positive
+  of the redesigned alert pipeline).
 - ced2c8 (front position) is genuinely marginal on both bands (-66/-68)
   and oscillates between them by design - connms holds either way.
   5GHz purity was never the goal; reliable fast uplinks were.
@@ -443,7 +447,17 @@ separates artifact from real dead links, so no per-victim retry alert can
 ever be actionable. The metrics stay exported for dashboards where relative
 change in the same victim over time may still carry signal. Network-wide
 aggregate ratios (SnifferRetryStorm) remain usable for acute-change
-detection only because the baseline absorbs the bias.
+detection only because the baseline absorbs the bias. **Cross-calibration
+nuance (verified 2027-01-02 over 48h pre-rotation, n=82-83 hourly points):**
+at the near-AP channel-aggregate level where the sniffer sits close to the
+serving AP (`cbdf00` at -28dBm from Gym, `cc7b68` at -17dBm from Upstairs),
+first transmissions decode cleanly and sniffer channel retry closely tracks
+AP-reported `tx_retry_pkts / tx_pkts`: `cbdf00` vs Gym `r=0.911` (mean
+`0.174` vs `0.172`, ratio `1.02x`); `cc7b68` vs Upstairs `r=0.730` (mean
+`0.335` vs `0.308`, ratio `1.12x`). Near-AP channel-aggregate sniffer retry
+tracks own-AP retry reality (98.5-99.3% of talker frames on occupied
+channels are own traffic), while per-victim ratios remain decode-inflated
+and non-alertable.
 
 ## Frame-type invisibility trap
 
