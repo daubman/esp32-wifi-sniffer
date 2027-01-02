@@ -733,6 +733,13 @@ The production architecture therefore inverts the s3 epoch:
   across the per-epoch reboot. RTC_DATA_ATTR DOES NOT SURVIVE esp_restart on
   c5 (measured: boot counter resets every epoch) while noinit dram does.
   use __NOINIT_ATTR for everything persistent. this cost a debugging cycle.
+  CRITICAL TRAP (verified 2027-01-02): OTA updates end in a warm esp_restart(),
+  so DRAM is NOT zeroed across an OTA image change. Whenever new __NOINIT_ATTR
+  globals are added or reordered, you MUST bump PERSIST_MAGIC in sniffer_main.c
+  (and capture.c independently guards its own table with CAP_PERSIST_MAGIC and
+  bounds checks in capture_init()). Without that bump, a newly added noinit
+  counter inherits garbage DRAM and silently disables the feature until cold
+  power-cycle.
 - ota rollback gets stronger for free: unvalidated firmware that cannot
   complete one full epoch reverts at its first epoch-end reboot. validation
   happens after exactly one full epoch with a successful publish - the
@@ -754,10 +761,12 @@ the driver/ap prefers 2.4 when both are loud. the canary data is still valid
 (assoc latency+success per ssid) but band-specific probing would need bssid
 pinning if ever required.
 
-known loose end: minheap dipped to ~5kb in early boots (36kb static store +
-scan results + publish mallocs transiently overlap). it survives, but if
-random crashes appear, suspect memory before anything else and shrink
-STORE_BLOB_CAP or the beacons malloc.
+heap headroom (fixed 2027-01-02): early builds dipped to <1KB minheap when
+36KB static store + 28.8KB static `g_capframes` + 37KB inline `ie_hex[48]`
+overlapped with census scan and publish mallocs. `g_capframes` is now
+malloc'd only while capture mode is active, and detail-SSID IEs use a 24-slot
+raw-byte pool hex-encoded on publish - reclaiming ~56KB static BSS and raising
+`sniffer_heap_min_bytes` from <1KB to >50KB across the fleet.
 
 ## c5 instrumentation catalog (2026-12-30 batch)
 
@@ -784,7 +793,7 @@ metrics the c5 fleet now emits beyond the s3 baseline, all verified live:
   eviction, 8 = tp-link eviction variant seen in the tuya storm.
 - `sniffer_csa_beacons{bssid,to_ch}` - channel switch announcements. a dfs
   evacuation is now visible as it happens. correlates with
-  WifiApChannelChanged / SnifferCsaHeard vmalert rules.
+  WifiApChannelChanged / SnifferCsaEvent vmalert rules.
 - `sniffer_tracked_data_frames/retries/airtime_us_total{mac}` - per-victim
   cumulative counters. NOT alertable: SnifferDeviceDeadLink was deleted
   2027-01-01 because passive retry share is decode-bias-inflated (see

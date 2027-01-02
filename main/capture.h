@@ -15,6 +15,7 @@
 #define MAX_PROBES 64
 #define MAX_TALKERS 16
 #define IE_HEX_CAP 384
+#define MAX_IE_HEX 24
 #define SSID_CAP 33
 
 typedef struct {
@@ -27,7 +28,7 @@ typedef struct {
   uint32_t count;
   uint8_t ie_ids[48];
   uint8_t ie_id_count;
-  char ie_hex[IE_HEX_CAP * 2 + 1];  // hex for detail ssids only
+  int8_t ie_slot;   // index into g_cap.ie_raw[] for detail ssids, -1 if none
   bool has_hex;
   bool used;
 } beacon_entry_t;
@@ -145,6 +146,11 @@ typedef struct {
   deauth_entry_t deauths_attr[MAX_DEAUTH];
   csa_entry_t csas[MAX_CSA];
   beacon_entry_t beacons[MAX_BEACONS];
+  // raw tagged-params pool for detail-ssid beacons only (24 * 384B = 9KB vs
+  // 48 * 769B = 37KB inline hex strings). hex-encoded on publish.
+  uint8_t ie_raw[MAX_IE_HEX][IE_HEX_CAP];
+  uint16_t ie_raw_len[MAX_IE_HEX];
+  uint8_t ie_raw_used;
   // per-channel beacon-seen bits, set in the frame handler before any table
   // decision. the wedge detector reads this, not the table: the table caps
   // at MAX_BEACONS with no eviction, and in dense neighborhoods it saturates
@@ -163,6 +169,7 @@ void capture_reset_persistent(void);
 void capture_init(void);
 void capture_register_own_bssid(const uint8_t bssid[6], uint8_t ch);
 bool capture_is_own_bssid(const uint8_t bssid[6]);
+int capture_own_bssid_count(void);
 bool capture_strongest_ap(const char *ssid, uint8_t bssid_out[6], uint8_t *ch_out);
 // registered as the promiscuous rx callback
 void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type);

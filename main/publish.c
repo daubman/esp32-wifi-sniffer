@@ -460,37 +460,51 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
 }
 
 int publish_beacons(void) {
-  char *j = malloc(20480);
+  int cap = 20480;
+  char *j = malloc(cap);
   if (!j)
     return -1;
-  int cap = 20480;
   int used = 0;
   for (int i = 0; i < MAX_BEACONS; i++)
     if (g_cap.beacons[i].used)
       used++;
-  int n = snprintf(j, cap, "{\"n\":%d,\"aps\":[", used);
+  int n = jcat(j, cap, 0, "{\"n\":%d,\"aps\":[", used);
   bool first = true;
+  static const char *hexd = "0123456789abcdef";
   for (int i = 0; i < MAX_BEACONS; i++) {
     beacon_entry_t *e = &g_cap.beacons[i];
     if (!e->used)
       continue;
     char esc[SSID_CAP * 2];
     json_escape(esc, sizeof(esc), e->ssid);
-    n += snprintf(j + n, cap - n,
-                  "%s{\"b\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"s\":\"%s\",\"rssi\":%d,\"last\":%d,\"rxch\":%d,\"apch\":%d,\"cnt\":%lu,\"ies\":[",
-                  first ? "" : ",", e->bssid[0], e->bssid[1], e->bssid[2], e->bssid[3], e->bssid[4], e->bssid[5],
-                  esc, e->rssi_max, e->rssi_last, e->rx_channel, e->ap_channel ? e->ap_channel : e->rx_channel, (unsigned long) e->count);
+    n = jcat(j, cap, n,
+             "%s{\"b\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"s\":\"%s\",\"rssi\":%d,\"last\":%d,\"rxch\":%d,\"apch\":%d,\"cnt\":%lu,\"ies\":[",
+             first ? "" : ",", e->bssid[0], e->bssid[1], e->bssid[2], e->bssid[3], e->bssid[4], e->bssid[5],
+             esc, e->rssi_max, e->rssi_last, e->rx_channel, e->ap_channel ? e->ap_channel : e->rx_channel, (unsigned long) e->count);
     first = false;
     for (int x = 0; x < e->ie_id_count; x++)
-      n += snprintf(j + n, cap - n, "%s%d", x ? "," : "", e->ie_ids[x]);
-    n += snprintf(j + n, cap - n, "]");
-    if (e->has_hex)
-      n += snprintf(j + n, cap - n, ",\"hex\":\"%s\"", e->ie_hex);
-    n += snprintf(j + n, cap - n, "}");
+      n = jcat(j, cap, n, "%s%d", x ? "," : "", e->ie_ids[x]);
+    n = jcat(j, cap, n, "]");
+    if (e->has_hex && e->ie_slot >= 0 && e->ie_slot < MAX_IE_HEX) {
+      uint16_t raw_len = g_cap.ie_raw_len[e->ie_slot];
+      if (raw_len > IE_HEX_CAP)
+        raw_len = IE_HEX_CAP;
+      if (n + 10 + (int) raw_len * 2 < cap - 16) {
+        n = jcat(j, cap, n, ",\"hex\":\"");
+        const uint8_t *raw = g_cap.ie_raw[e->ie_slot];
+        for (uint16_t k = 0; k < raw_len; k++) {
+          j[n++] = hexd[raw[k] >> 4];
+          j[n++] = hexd[raw[k] & 0xF];
+        }
+        j[n++] = '"';
+        j[n] = 0;
+      }
+    }
+    n = jcat(j, cap, n, "}");
     if (n >= cap - 1024)
       break;
   }
-  n += snprintf(j + n, cap - n, "]}");
+  n = jcat(j, cap, n, "]}");
   int rc = pub("beacons", j, n);
   free(j);
   return rc;

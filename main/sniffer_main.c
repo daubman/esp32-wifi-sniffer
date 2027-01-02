@@ -65,7 +65,10 @@ static EventGroupHandle_t g_events;
 // variable needs a validity sentinel: garbage cap_pending would wedge the
 // board in a phantom capture, garbage connfails inflates sniff backoff
 // forever. when the magic is wrong everything persistent resets to zero.
-#define PERSIST_MAGIC 0xC5DA7E01u
+// bump PERSIST_MAGIC whenever __NOINIT_ATTR globals are added or reordered so
+// OTA warm reboots cleanly reinitialize persistent RAM instead of inheriting
+// uninitialized DRAM garbage across images.
+#define PERSIST_MAGIC 0xC5DA7E02u
 static uint32_t __NOINIT_ATTR g_persist_magic = 0;
 static uint32_t __NOINIT_ATTR g_boot_count = 0;
 static uint32_t __NOINIT_ATTR g_uplink_fails = 0;
@@ -1036,6 +1039,7 @@ void app_main(void) {
             g_ul_hint_magic = UL_HINT_MAGIC;
             ESP_LOGI(TAG, "uplink hint seeded from census: ch%d rssi%d", best5_ch, best5_rssi);
           }
+          ESP_LOGI(TAG, "own-network bssids tracked: %d", capture_own_bssid_count());
           for (int a = 0; a < got; a++) {
             wifi_ap_record_t *r = &recs[a];
             int slot = -1;

@@ -2,6 +2,7 @@
 #include "esp_attr.h"
 #include "esp_wifi.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include "secrets.h"
 
 capture_t g_cap;
@@ -10,17 +11,23 @@ capture_t g_cap;
 // capture_wants_detail() (our own ssids, excluding separate-site networks like
 // 7Larsen). kept in noinit so epoch-end esp_restart retains known own bssids
 // immediately at the start of the next capture window.
-#define MAX_OWN_BSSIDS 32
+#define MAX_OWN_BSSIDS 64
+#define CAP_PERSIST_MAGIC 0xCA9B5501u
 typedef struct {
   uint8_t bssid[6];
   uint8_t ch;
   bool used;
 } own_bssid_t;
+static __NOINIT_ATTR uint32_t g_cap_persist_magic;
 static __NOINIT_ATTR own_bssid_t g_own_bssids[MAX_OWN_BSSIDS];
 static __NOINIT_ATTR int g_own_bssids_n;
 
+int capture_own_bssid_count(void) {
+  return (g_own_bssids_n >= 0 && g_own_bssids_n <= MAX_OWN_BSSIDS) ? g_own_bssids_n : 0;
+}
+
 void capture_register_own_bssid(const uint8_t bssid[6], uint8_t ch) {
-  if (!bssid)
+  if (!bssid || g_own_bssids_n < 0 || g_own_bssids_n > MAX_OWN_BSSIDS)
     return;
   for (int i = 0; i < g_own_bssids_n && i < MAX_OWN_BSSIDS; i++) {
     if (g_own_bssids[i].used && memcmp(g_own_bssids[i].bssid, bssid, 6) == 0) {
@@ -87,6 +94,7 @@ void capture_reset_persistent(void) {
   g_tracked_n = 0;
   memset(g_own_bssids, 0, sizeof(g_own_bssids));
   g_own_bssids_n = 0;
+  g_cap_persist_magic = CAP_PERSIST_MAGIC;
 }
 
 void capture_set_tracked(const uint8_t macs[][6], int n) {
@@ -158,6 +166,13 @@ static inline void track_frame(const uint8_t *tx, const uint8_t *rx1, int8_t rss
 }
 
 void capture_init(void) {
+  // self-defend against OTA warm reboots whose __NOINIT_ATTR layout changed
+  // or shifted without a cold power cycle.
+  if (g_cap_persist_magic != CAP_PERSIST_MAGIC ||
+      g_own_bssids_n < 0 || g_own_bssids_n > MAX_OWN_BSSIDS ||
+      g_tracked_n < 0 || g_tracked_n > MAX_TRACKED) {
+    capture_reset_persistent();
+  }
   capture_detail_init();
   capture_reset_epoch();
 }
@@ -273,6 +288,7 @@ static void handle_beacon(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_
     memcpy(e->bssid, bssid, 6);
     e->rssi_max = -127;
     e->rssi_last = -127;
+    e->ie_slot = -1;
   }
   e->count++;
   if (rssi > e->rssi_max)
@@ -310,15 +326,14 @@ static void handle_beacon(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_
   if (e->ssid[0] != 0 && capture_wants_detail(e->ssid))
     capture_register_own_bssid(bssid, e->ap_channel ? e->ap_channel : rxch);
 
-  // full tagged-params hex for detail ssids, captured once per epoch per bssid
-  if (!e->has_hex && e->ssid[0] != 0 && capture_wants_detail(e->ssid)) {
+  // full tagged-params raw bytes for detail ssids, captured once per epoch per
+  // bssid into the shared pool (hex-encoded at publish time to save ~28KB RAM)
+  if (!e->has_hex && e->ssid[0] != 0 && capture_wants_detail(e->ssid) && g_cap.ie_raw_used < MAX_IE_HEX) {
     int cap = ies_len < IE_HEX_CAP ? ies_len : IE_HEX_CAP;
-    static const char *hexd = "0123456789abcdef";
-    for (int i = 0; i < cap && i * 2 < IE_HEX_CAP * 2; i++) {
-      e->ie_hex[i * 2] = hexd[ies[i] >> 4];
-      e->ie_hex[i * 2 + 1] = hexd[ies[i] & 0xF];
-    }
-    e->ie_hex[cap * 2] = 0;
+    int slot = g_cap.ie_raw_used++;
+    memcpy(g_cap.ie_raw[slot], ies, cap);
+    g_cap.ie_raw_len[slot] = (uint16_t) cap;
+    e->ie_slot = (int8_t) slot;
     e->has_hex = true;
   }
 }
@@ -523,7 +538,10 @@ static uint8_t ap_channel_of(const uint8_t *bssid) {
 
 
 // ---- capture mode: fixed-channel frame log for server-tasked debugging ----
-static cap_frame_t g_capframes[CAP_MAX_FRAMES];
+// dynamically allocated only while a capture shift is active (saves 28.8KB
+// static BSS on every normal epoch, raising fleet min-heap headroom from <1KB
+// to >55KB).
+static cap_frame_t *g_capframes = NULL;
 static int g_capframes_n = 0;
 static uint8_t g_capmacs[MAX_TRACKED][6];
 static int g_capmacs_n = 0;
@@ -532,17 +550,26 @@ static uint32_t g_cap_t0 = 0;
 
 void capture_mode_begin(const uint8_t macs[][6], int nmacs, uint8_t channel) {
   g_capframes_n = 0;
+  if (!g_capframes)
+    g_capframes = malloc(CAP_MAX_FRAMES * sizeof(cap_frame_t));
   g_capmacs_n = nmacs > MAX_TRACKED ? MAX_TRACKED : nmacs;
   for (int i = 0; i < g_capmacs_n; i++)
     memcpy(g_capmacs[i], macs[i], 6);
-  g_capmode = true;
+  g_capmode = (g_capframes != NULL);
   g_cap_t0 = xTaskGetTickCount() * portTICK_PERIOD_MS;
   esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
 }
 
 int capture_frame_count(void) { return g_capframes_n; }
 const cap_frame_t *capture_frames(void) { return g_capframes; }
-void capture_mode_reset(void) { g_capmode = false; g_capframes_n = 0; }
+void capture_mode_reset(void) {
+  g_capmode = false;
+  g_capframes_n = 0;
+  if (g_capframes) {
+    free(g_capframes);
+    g_capframes = NULL;
+  }
+}
 // end of a capture segment: stop diverting frames so normal epoch stats
 // resume, but keep the buffer intact for the uplink flush that follows.
 void capture_mode_stop(void) { g_capmode = false; }
@@ -551,7 +578,7 @@ bool capture_mode_active(void) { return g_capmode; }
 // called from rx cb for every frame when capture mode is on. returns true if
 // the frame involved a capture target (and was logged).
 static bool capture_log_frame(const wifi_promiscuous_pkt_t *pkt, uint8_t type) {
-  if (!g_capmode || g_capframes_n >= CAP_MAX_FRAMES)
+  if (!g_capmode || !g_capframes || g_capframes_n >= CAP_MAX_FRAMES)
     return false;
   const uint8_t *f = pkt->payload;
   if (pkt->rx_ctrl.sig_len < 24)
