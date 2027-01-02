@@ -5,6 +5,31 @@ months. Read before debugging any board behavior, flashing, or changing the
 firmware. Every entry cost real hours; most cost them in the wrong place
 first, which is why they are written down.
 
+## Current fleet state (2027-01-02)
+
+Six c5 boards deployed, five live. Positions are owned by the homelab
+repo (`.claude/CLAUDE.md` "Wi-Fi sniffer fleet positions" table) - update
+THERE on any physical move, here on firmware/state truth.
+
+- Firmware fleet-wide: epoch-inversion architecture, uplink migration to
+  C1EveryDay with 5GHz enforcement ladder + adaptive window + census-seeded
+  hints (final build 20270101152648). Uplink connms uniform 1.7-1.95s
+  fleet-wide; pre-migration worst case was mean 6s / peak 16.4s.
+- All five live boards uplink on 5GHz radios with position-correct AP
+  diversity (gym board on 5G-gym ch149 at -32, upstairs-adjacent on
+  5G-upst ch132, fringe on 5G-main ch100).
+- cf585c (window-fan position): DARK since 19:29 ET 2027-01-01.
+  Power-event signature - zero panic/brownout/wdt counters, publish
+  stream simply stops. SnifferStale fired correctly (first true positive
+  of the redesigned alert pipeline). PHYSICAL RETRIEVAL/REFLASH PENDING.
+- ced2c8 (front position) is genuinely marginal on both bands (-66/-68)
+  and oscillates between them by design - connms holds either way.
+  5GHz purity was never the goal; reliable fast uplinks were.
+- The s3 era is over: all s3 boards retired to spare parts 2026-12-30/31.
+  1a3a20 (s3) is still deployed somewhere unknown - position uncertain,
+  find-and-reflash is low priority since c5 coverage is complete without
+  it.
+
 ## Clone-board hardware reality
 
 Scope note: this section is about the cheap clone ESP32-S3 dev boards. The
@@ -732,8 +757,11 @@ metrics the c5 fleet now emits beyond the s3 baseline, all verified live:
   evacuation is now visible as it happens. correlates with
   WifiApChannelChanged / SnifferCsaHeard vmalert rules.
 - `sniffer_tracked_data_frames/retries/airtime_us_total{mac}` - per-victim
-  cumulative counters. drives SnifferDeviceDeadLink (retry share >50%
-  sustained = walking-dead state-mismatch loop).
+  cumulative counters. NOT alertable: SnifferDeviceDeadLink was deleted
+  2027-01-01 because passive retry share is decode-bias-inflated (see
+  "Passive retry measurement is structurally inflated") - the metric is
+  still useful for relative comparison and victim census, never as an
+  absolute dead-link verdict.
 - adaptive 5ghz dwell: hop slots rebuilt per boot from cross-epoch activity
   ema in noinit - hot channels earn extra slots, one slot rotates the cold
   universe for discovery (ch40 appeared within an hour of deployment, proving
