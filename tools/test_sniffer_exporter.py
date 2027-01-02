@@ -13,6 +13,8 @@ def clean_state(tmp_path, monkeypatch):
         ex.state.clear()
         ex.arrival.clear()
         ex.presence.clear()
+        ex.counters.clear()
+        ex.last_stats_seq.clear()
     monkeypatch.setattr(ex, "CAPTURE_DIR", str(tmp_path / "captures"))
     yield
 
@@ -137,6 +139,23 @@ def test_deauth_victim_metrics_distinct_counts_and_detail():
     assert 'sniffer_deauth_attr_victims{device="sniffer-aabbcc",class="own_tx"} 2' in body
     assert 'sniffer_deauth_victim_frames{device="sniffer-aabbcc",class="own_tx",victim="aa:bb:cc:dd:ee:ff"} 150' in body
     assert 'sniffer_deauth_victim_frames{device="sniffer-aabbcc",class="own_tx",victim="11:22:33:44:55:66"} 3' in body
-    # foreign victims get the aggregate count but no per-victim detail series
+    # foreign victims get the aggregate count but no per-victim detail series below flood threshold (10)
     assert 'sniffer_deauth_attr_victims{device="sniffer-aabbcc",class="foreign"} 1' in body
-    assert 'victim="99:88:77:66:55:44"' not in body
+    assert 'victim="99:88:77:66:55:44"' in body  # n=40 >= 10 flood threshold
+
+
+def test_own_foreign_channel_split_and_heap_metrics():
+    p = json.loads(stats_payload(heap=65432, mheap=12345))
+    p["ch"][0].update({"od": 40, "or": 3, "oa": 4000, "fd": 10, "fr": 1, "fa": 1000})
+    ex.process_message("sniffer/sniffer-c50001/stats", json.dumps(p).encode())
+    body = ex.render()
+    assert 'sniffer_heap_free_bytes{device="sniffer-c50001"} 65432' in body
+    assert 'sniffer_heap_min_bytes{device="sniffer-c50001"} 12345' in body
+    assert 'sniffer_channel_own_utilization_ratio{device="sniffer-c50001",channel="6"} 0.002000' in body
+    assert 'sniffer_channel_foreign_utilization_ratio{device="sniffer-c50001",channel="6"} 0.000500' in body
+    assert 'sniffer_channel_own_frames_total{device="sniffer-c50001",channel="6"} 40' in body
+    assert 'sniffer_channel_own_retries_total{device="sniffer-c50001",channel="6"} 3' in body
+    assert 'sniffer_channel_own_airtime_us_total{device="sniffer-c50001",channel="6"} 4000' in body
+    assert 'sniffer_channel_foreign_frames_total{device="sniffer-c50001",channel="6"} 10' in body
+    assert 'sniffer_channel_foreign_retries_total{device="sniffer-c50001",channel="6"} 1' in body
+    assert 'sniffer_channel_foreign_airtime_us_total{device="sniffer-c50001",channel="6"} 1000' in body

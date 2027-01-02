@@ -13,8 +13,14 @@ THERE on any physical move, here on firmware/state truth.
 
 - Firmware fleet-wide: epoch-inversion architecture, uplink migration to
   C1EveryDay with 5GHz enforcement ladder + adaptive window + census-seeded
-  hints (final build 20270101152648). Uplink connms uniform 1.7-1.95s
-  fleet-wide; pre-migration worst case was mean 6s / peak 16.4s.
+  hints, plus **2027-01-02 BSS-level own-vs-foreign channel separation**
+  (`od/or/oa` own data/retries/airtime vs `fd/fr/fa` foreign data/retries/
+  airtime classified in `capture_rx_cb` via 802.11 ToDS/FromDS BSSID lookup
+  against census+beacon learned home BSSIDs), 11b CCK 192us preamble timing,
+  bounded `jcat()` JSON serialization, cold-boot `__NOINIT_ATTR` zeroing
+  (`g_wedge_strikes_ch`, `g_enf_fail_streak`, persistent tracked MACs/own
+  BSSIDs), and heap telemetry (`heap`/`mheap`). Uplink connms uniform
+  1.7-1.95s fleet-wide; pre-migration worst case was mean 6s / peak 16.4s.
 - All five live boards uplink on 5GHz radios with position-correct AP
   diversity (gym board on 5G-gym ch149 at -32, upstairs-adjacent on
   5G-upst ch132, fringe on 5G-main ch100).
@@ -757,6 +763,15 @@ STORE_BLOB_CAP or the beacons malloc.
 
 metrics the c5 fleet now emits beyond the s3 baseline, all verified live:
 
+- `sniffer_channel_own_{frames,retries,airtime_us}_total` and
+  `sniffer_channel_foreign_{frames,retries,airtime_us}_total` plus
+  `sniffer_channel_{own,foreign}_utilization_ratio` (added 2027-01-02) -
+  exact BSS-classified own-vs-foreign per-channel split from `capture_rx_cb`
+  (802.11 ToDS/FromDS BSSID lookup against `DETAIL_SSIDS` home BSSIDs,
+  excluding separate-site `7Larsen`). Eliminates the own-load confound where
+  occupied channels carried 98-99% own traffic in raw channel totals.
+- `sniffer_heap_free_bytes` / `sniffer_heap_min_bytes` (added 2027-01-02) -
+  remote heap headroom telemetry without needing serial console access.
 - `sniffer_scan_ap_count/max_rssi_dbm/phy_bitmask{channel}` - per-boot scan
   census. neighbor-environment ground truth: scan-side congestion (vs airtime
   traffic-side), proximity, phy modernization. the scan already ran every boot

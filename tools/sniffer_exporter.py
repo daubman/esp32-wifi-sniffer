@@ -57,7 +57,7 @@ def counter_add(key, delta):
 # from the fleet's own beacon surveys: every bssid observed broadcasting one of
 # these ssids (covers base macs and derived per-ssid bssids automatically, and
 # tracks ap swaps/channel moves with zero config). override via env.
-OWN_SSIDS = set(x for x in os.environ.get("OWN_SSIDS", "C1EveryDay,IoT24,7Larsen").split(",") if x)
+OWN_SSIDS = set(x for x in os.environ.get("OWN_SSIDS", "C1EveryDay,IoT24,WPA2Only,Bridge5G,C1MLO,7Larsen").split(",") if x)
 
 
 def fleet_mac_suffixes(snap):
@@ -130,6 +130,15 @@ def process_message(topic, payload, retained=False):
                     counter_add((dev, "ch_retries", c), ch.get("r", 0))
                     counter_add((dev, "ch_deauths", c), ch.get("de", 0))
                     counter_add((dev, "ch_airtime", c), ch.get("air", 0))
+                    # own-vs-foreign BSS split (firmware 2027-01-02+): absent on older
+                    # builds, so only accumulate when keys exist.
+                    if "od" in ch or "fd" in ch:
+                        counter_add((dev, "ch_own_data", c), ch.get("od", 0))
+                        counter_add((dev, "ch_own_retries", c), ch.get("or", 0))
+                        counter_add((dev, "ch_own_airtime", c), ch.get("oa", 0))
+                        counter_add((dev, "ch_for_data", c), ch.get("fd", 0))
+                        counter_add((dev, "ch_for_retries", c), ch.get("fr", 0))
+                        counter_add((dev, "ch_for_airtime", c), ch.get("fa", 0))
                 pr = obj.get("pr")
                 if pr:
                     counter_add((dev, "probe_total", 0), 1)
@@ -194,9 +203,12 @@ def render():
         # ced358 were invisible until this existed (2027-01-01).
         if "connms" in s:
             out.append('sniffer_connect_ms{%s} %s' % (lbl, s.get("connms", 0)))
-        # reset reason of this boot. 5 = deep-sleep wake: on wedge-recovery
-        # firmware it is the direct evidence that an rf power cycle happened.
+        # reset reason of this boot. 8 = deep-sleep wake (ESP_RST_DEEPSLEEP).
         out.append('sniffer_reset_reason{%s} %s' % (lbl, s.get("rr", 0)))
+        if "heap" in s:
+            out.append('sniffer_heap_free_bytes{%s} %s' % (lbl, s.get("heap", 0)))
+        if "mheap" in s:
+            out.append('sniffer_heap_min_bytes{%s} %s' % (lbl, s.get("mheap", 0)))
         # rx wedge detector: count of scan-strong channels capture was deaf to
         # this epoch. absent on pre-detector firmware - no series emitted.
         if "wd" in s:
@@ -246,6 +258,10 @@ def render():
             out.append('sniffer_channel_dwell_ms{%s} %d' % (cl_, dwe))
             if dwe > 0:
                 out.append('sniffer_channel_utilization_ratio{%s} %.6f' % (cl_, ch.get("air", 0) / (dwe * 1000)))
+                if "oa" in ch:
+                    out.append('sniffer_channel_own_utilization_ratio{%s} %.6f' % (cl_, ch.get("oa", 0) / (dwe * 1000)))
+                if "fa" in ch:
+                    out.append('sniffer_channel_foreign_utilization_ratio{%s} %.6f' % (cl_, ch.get("fa", 0) / (dwe * 1000)))
             out.append('sniffer_channel_frames{%s,type="mgmt"} %d' % (cl_, ch.get("m", 0)))
             out.append('sniffer_channel_frames{%s,type="data"} %d' % (cl_, ch.get("d", 0)))
             out.append('sniffer_channel_frames{%s,type="ctrl"} %d' % (cl_, ch.get("x", 0)))
@@ -401,6 +417,18 @@ def render():
                 out.append('sniffer_channel_retries_total{%s} %d' % (cl, val))
             elif kind == "ch_deauths":
                 out.append('sniffer_channel_deauths_total{%s} %d' % (cl, val))
+            elif kind == "ch_own_data":
+                out.append('sniffer_channel_own_frames_total{%s} %d' % (cl, val))
+            elif kind == "ch_own_retries":
+                out.append('sniffer_channel_own_retries_total{%s} %d' % (cl, val))
+            elif kind == "ch_own_airtime":
+                out.append('sniffer_channel_own_airtime_us_total{%s} %d' % (cl, val))
+            elif kind == "ch_for_data":
+                out.append('sniffer_channel_foreign_frames_total{%s} %d' % (cl, val))
+            elif kind == "ch_for_retries":
+                out.append('sniffer_channel_foreign_retries_total{%s} %d' % (cl, val))
+            elif kind == "ch_for_airtime":
+                out.append('sniffer_channel_foreign_airtime_us_total{%s} %d' % (cl, val))
             else:
                 tmap = {"ch_mgmt": "mgmt", "ch_data": "data", "ch_ctrl": "ctrl", "ch_misc": "misc"}
                 out.append('sniffer_channel_frames_total{%s,type="%s"} %d' % (cl, tmap.get(kind, kind), val))

@@ -627,10 +627,16 @@ void app_main(void) {
     g_boots_no_publish = 0;
     g_epoch_seq = 0;
     g_wedge_strikes = 0;
+    memset(g_wedge_strikes_ch, 0, sizeof(g_wedge_strikes_ch));
+    g_enf_fail_streak = 0;
+    g_ul_hint_magic = 0;
+    g_ul_hint_ch = 0;
+    memset(g_ul_hint_bssid, 0, sizeof(g_ul_hint_bssid));
     g_cap_pending = false;
     g_cap_flush_pending = false;
     g_cap_remaining_ms = 0;
     g_cap_done_hash = 0;
+    capture_reset_persistent();
 #if CONFIG_IDF_TARGET_ESP32C5
     for (int i = 0; i < N5G; i++)
       g_ch5_ema[i] = 0.0f;
@@ -1010,6 +1016,13 @@ void app_main(void) {
           uint8_t best5_ch = 0;
           for (int a = 0; a < got; a++) {
             wifi_ap_record_t *r = &recs[a];
+            // seed own-network BSSID table from census truth so data/mgmt frames
+            // classify own vs foreign from the very first millisecond of capture.
+            char sbuf[SSID_CAP];
+            memcpy(sbuf, r->ssid, 32);
+            sbuf[32] = 0;
+            if (sbuf[0] && capture_wants_detail(sbuf))
+              capture_register_own_bssid(r->bssid, r->primary);
             if (r->primary > 13 && r->rssi > best5_rssi &&
                 strncmp((char *) r->ssid, WIFI_SSID, 32) == 0) {
               best5_rssi = r->rssi;

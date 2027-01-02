@@ -17,9 +17,27 @@
 #define FW_VERSION "dev"
 #endif
 #include "esp_log.h"
+#include "esp_system.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+
+// Safe bounded JSON append: snprintf returns the WOULD-BE length, which makes
+// `n += snprintf(j + n, cap - n, ...)` overflow `cap - n` negative into a heap
+// overrun if the buffer ever fills. Clamp strictly to cap - 1.
+static int jcat(char *buf, int cap, int n, const char *fmt, ...) {
+  if (n >= cap - 1)
+    return cap - 1;
+  va_list ap;
+  va_start(ap, fmt);
+  int w = vsnprintf(buf + n, (size_t) (cap - n), fmt, ap);
+  va_end(ap);
+  if (w < 0)
+    return n;
+  n += w;
+  return n >= cap ? cap - 1 : n;
+}
 
 const char *publish_device_name(void);
 
@@ -284,136 +302,134 @@ static int pub(const char *suffix, const char *payload, int len) {
   return esp_mqtt_client_publish(g_client, topic, payload, len, 0, 0);
 }
 
-// stats json: per-channel counts incl retries/rssi misc, plus liveness counters
+// stats json: per-channel counts incl own/foreign split, retries/rssi misc, plus liveness & heap counters
 int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, uint32_t ts, uint32_t seq, uint32_t connfails, uint32_t connms) {
-  int cap = 10240;
+  int cap = 12288;
   char *j = malloc(cap);
   if (!j)
     return -1;
-  int n = snprintf(j, cap, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"connms\":%lu,\"ip\":\"%s\",\"jb\":\"%s\",\"jr\":%d,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu",
-                   (unsigned long) uptime_s, rr, (unsigned long) boots, (unsigned long) sniff_ms,
-                   (unsigned long) ts, FW_VERSION, (unsigned long) seq, (unsigned long) connfails, (unsigned long) connms, g_ip, g_bssid, g_bssid_rssi, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops);
+  int n = jcat(j, cap, 0, "{\"up\":%lu,\"rr\":%d,\"boots\":%lu,\"sniffms\":%lu,\"ts\":%lu,\"fw\":\"%s\",\"seq\":%lu,\"connfails\":%lu,\"connms\":%lu,\"ip\":\"%s\",\"jb\":\"%s\",\"jr\":%d,\"cb\":%lu,\"lmiss\":%lu,\"drops\":%lu,\"heap\":%lu,\"mheap\":%lu",
+               (unsigned long) uptime_s, rr, (unsigned long) boots, (unsigned long) sniff_ms,
+               (unsigned long) ts, FW_VERSION, (unsigned long) seq, (unsigned long) connfails, (unsigned long) connms, g_ip, g_bssid, g_bssid_rssi, (unsigned long) g_cap.cb_hits, (unsigned long) g_cap.cb_lock_miss, (unsigned long) g_cap.drops,
+               (unsigned long) esp_get_free_heap_size(), (unsigned long) esp_get_minimum_free_heap_size());
   if (g_wedge_div >= 0) {
-    n += snprintf(j + n, cap - n, ",\"wd\":%d", g_wedge_div);
+    n = jcat(j, cap, n, ",\"wd\":%d", g_wedge_div);
   }
   {
-    // blackbox summary: the fleet's postmortem data must live in metrics, not
-    // only on a console. lifetime counters let vmalert fire on increments;
-    // the boot-rr ring answers "what killed the last boots" remotely - rr 8
-    // entries prove deep-sleep wakes happened, their absence after rxwedge
-    // events proves the opposite.
     uint32_t bp, bb_, bw, bn, brw;
     blackbox_counters(&bp, &bb_, &bw, &bn, &brw);
     uint8_t rrs[8];
     int nrr = blackbox_boot_rrs(rrs, 8);
-    n += snprintf(j + n, cap - n, ",\"bb\":{\"pan\":%lu,\"bo\":%lu,\"wdt\":%lu,\"noip\":%lu,\"rxw\":%lu,\"rrs\":[",
-                  (unsigned long) bp, (unsigned long) bb_, (unsigned long) bw, (unsigned long) bn, (unsigned long) brw);
+    n = jcat(j, cap, n, ",\"bb\":{\"pan\":%lu,\"bo\":%lu,\"wdt\":%lu,\"noip\":%lu,\"rxw\":%lu,\"rrs\":[",
+             (unsigned long) bp, (unsigned long) bb_, (unsigned long) bw, (unsigned long) bn, (unsigned long) brw);
     for (int i = 0; i < nrr && n < cap - 20; i++)
-      n += snprintf(j + n, cap - n, "%s%u", i ? "," : "", rrs[i]);
-    n += snprintf(j + n, cap - n, "]}");
+      n = jcat(j, cap, n, "%s%u", i ? "," : "", rrs[i]);
+    n = jcat(j, cap, n, "]}");
   }
   if (g_probe_ok >= 0) {
-    n += snprintf(j + n, cap - n, ",\"pr\":{\"ok\":%d,\"ms\":%lu,\"rssi\":%d,\"ch\":%d}",
-                  g_probe_ok, (unsigned long) g_probe_ms, g_probe_rssi, g_probe_ch);
+    n = jcat(j, cap, n, ",\"pr\":{\"ok\":%d,\"ms\":%lu,\"rssi\":%d,\"ch\":%d}",
+             g_probe_ok, (unsigned long) g_probe_ms, g_probe_rssi, g_probe_ch);
     g_probe_ok = -1;  // consumed - a missed probe next epoch must not replay stale data
   }
   if (g_scan_n > 0) {
-    n += snprintf(j + n, cap - n, ",\"scan\":[");
+    n = jcat(j, cap, n, ",\"scan\":[");
     for (int s = 0; s < g_scan_n && n < cap - 40; s++) {
-      n += snprintf(j + n, cap - n, "%s{\"c\":%d,\"n\":%d,\"r\":%d,\"p\":%d}",
-                    s ? "," : "", g_scan[s].ch, g_scan[s].n, g_scan[s].rssi, g_scan[s].phy);
+      n = jcat(j, cap, n, "%s{\"c\":%d,\"n\":%d,\"r\":%d,\"p\":%d}",
+               s ? "," : "", g_scan[s].ch, g_scan[s].n, g_scan[s].rssi, g_scan[s].phy);
     }
-    n += snprintf(j + n, cap - n, "]");
+    n = jcat(j, cap, n, "]");
   }
-  n += snprintf(j + n, cap - n, ",\"ch\":[");
+  n = jcat(j, cap, n, ",\"ch\":[");
+  bool first_ch = true;
   for (int c = 1; c <= MAX_CHANNEL; c++) {
     if (!g_cap.dwell_ms[c] && !g_cap.mgmt[c] && !g_cap.data[c] && !g_cap.ctrl[c] && !g_cap.misc[c])
       continue;
     int avg = g_cap.rssi_n[c] ? (int) (g_cap.rssi_sum[c] / g_cap.rssi_n[c]) : 0;
     int navg = g_cap.noise_n[c] ? (int) (g_cap.noise_sum[c] / (int32_t) g_cap.noise_n[c]) : 0;
-    n += snprintf(j + n, cap - n, "%s{\"c\":%d,\"m\":%lu,\"d\":%lu,\"x\":%lu,\"e\":%lu,\"r\":%lu,\"ra\":%d,\"rm\":%d,\"air\":%lu,\"ht\":%lu,\"nf\":%d,\"nfx\":%d,\"dwe\":%lu,\"de\":%lu}",
-                  c > 1 ? "," : "", c, (unsigned long) g_cap.mgmt[c], (unsigned long) g_cap.data[c],
-                  (unsigned long) g_cap.ctrl[c], (unsigned long) g_cap.misc[c], (unsigned long) g_cap.retries[c],
-                  avg, g_cap.rssi_n[c] ? (int) g_cap.rssi_max[c] : 0,
-                  (unsigned long) g_cap.airtime_us[c], (unsigned long) g_cap.ht_frames[c],
-                  navg, g_cap.noise_n[c] ? (int) g_cap.noise_max[c] : 0, (unsigned long) g_cap.dwell_ms[c],
-                  (unsigned long) g_cap.deauths[c]);
-    if (n >= cap - 32)
+    n = jcat(j, cap, n, "%s{\"c\":%d,\"m\":%lu,\"d\":%lu,\"x\":%lu,\"e\":%lu,\"r\":%lu,\"ra\":%d,\"rm\":%d,\"air\":%lu,\"ht\":%lu,\"nf\":%d,\"nfx\":%d,\"dwe\":%lu,\"de\":%lu,\"od\":%lu,\"or\":%lu,\"oa\":%lu,\"fd\":%lu,\"fr\":%lu,\"fa\":%lu}",
+             first_ch ? "" : ",", c, (unsigned long) g_cap.mgmt[c], (unsigned long) g_cap.data[c],
+             (unsigned long) g_cap.ctrl[c], (unsigned long) g_cap.misc[c], (unsigned long) g_cap.retries[c],
+             avg, g_cap.rssi_n[c] ? (int) g_cap.rssi_max[c] : 0,
+             (unsigned long) g_cap.airtime_us[c], (unsigned long) g_cap.ht_frames[c],
+             navg, g_cap.noise_n[c] ? (int) g_cap.noise_max[c] : 0, (unsigned long) g_cap.dwell_ms[c],
+             (unsigned long) g_cap.deauths[c],
+             (unsigned long) g_cap.own_data[c], (unsigned long) g_cap.own_retries[c], (unsigned long) g_cap.own_airtime_us[c],
+             (unsigned long) g_cap.for_data[c], (unsigned long) g_cap.for_retries[c], (unsigned long) g_cap.for_airtime_us[c]);
+    first_ch = false;
+    if (n >= cap - 160)
       break;
   }
-  n += snprintf(j + n, cap - n, "],\"talk\":[");
+  n = jcat(j, cap, n, "],\"talk\":[");
   {
     bool first = true;
     for (int i = 0; i < MAX_TALKERS; i++) {
       talker_entry_t *t = &g_cap.talkers[i];
       if (!t->used)
         continue;
-      n += snprintf(j + n, cap - n, "%s{\"m\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"f\":%lu,\"r\":%lu,\"air\":%lu,\"rssi\":%d,\"ch\":%d}",
-                    first ? "" : ",", t->mac[0], t->mac[1], t->mac[2], t->mac[3], t->mac[4], t->mac[5],
-                    (unsigned long) t->frames, (unsigned long) t->retries, (unsigned long) t->airtime_us, t->rssi_max, t->channel);
+      n = jcat(j, cap, n, "%s{\"m\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"f\":%lu,\"r\":%lu,\"air\":%lu,\"rssi\":%d,\"ch\":%d}",
+               first ? "" : ",", t->mac[0], t->mac[1], t->mac[2], t->mac[3], t->mac[4], t->mac[5],
+               (unsigned long) t->frames, (unsigned long) t->retries, (unsigned long) t->airtime_us, t->rssi_max, t->channel);
       first = false;
-      if (n >= cap - 128)
+      if (n >= cap - 256)
         break;
     }
   }
-  n += snprintf(j + n, cap - n, "]");  // close talk array - dropped when tracked was added; malformed json without it
-  if (capture_tracked_count() > 0) {
-    n += snprintf(j + n, cap - n, ",\"tracked\":[");
+  n = jcat(j, cap, n, "]");
+  if (capture_tracked_count() > 0 && n < cap - 256) {
+    n = jcat(j, cap, n, ",\"tracked\":[");
     bool first = true;
-    for (int i = 0; i < MAX_TRACKED; i++) {
+    for (int i = 0; i < MAX_TRACKED && n < cap - 192; i++) {
       tracked_entry_t *t = &g_cap.tracked[i];
       if (!t->used)
         continue;
-      n += snprintf(j + n, cap - n, "%s{\"m\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"f\":%lu,\"to\":%lu,\"r\":%lu,\"air\":%lu,\"rssi\":%d,\"pw\":%lu,\"pd\":%lu,\"au\":%lu,\"as\":%lu,\"dt\":%lu,\"dr\":%lu,\"mo\":%lu}",
-                    first ? "" : ",", t->mac[0], t->mac[1], t->mac[2], t->mac[3], t->mac[4], t->mac[5],
-                    (unsigned long) t->frames, (unsigned long) t->to_frames, (unsigned long) t->retries,
-                    (unsigned long) t->airtime_us, t->rssi_max, (unsigned long) t->probe_wild,
-                    (unsigned long) t->probe_dir, (unsigned long) t->auth, (unsigned long) t->assoc,
-                    (unsigned long) t->deauth_tx, (unsigned long) t->deauth_rx, (unsigned long) t->mgmt_other);
+      n = jcat(j, cap, n, "%s{\"m\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"f\":%lu,\"to\":%lu,\"r\":%lu,\"air\":%lu,\"rssi\":%d,\"pw\":%lu,\"pd\":%lu,\"au\":%lu,\"as\":%lu,\"dt\":%lu,\"dr\":%lu,\"mo\":%lu}",
+               first ? "" : ",", t->mac[0], t->mac[1], t->mac[2], t->mac[3], t->mac[4], t->mac[5],
+               (unsigned long) t->frames, (unsigned long) t->to_frames, (unsigned long) t->retries,
+               (unsigned long) t->airtime_us, t->rssi_max, (unsigned long) t->probe_wild,
+               (unsigned long) t->probe_dir, (unsigned long) t->auth, (unsigned long) t->assoc,
+               (unsigned long) t->deauth_tx, (unsigned long) t->deauth_rx, (unsigned long) t->mgmt_other);
       first = false;
     }
-    n += snprintf(j + n, cap - n, "]");
+    n = jcat(j, cap, n, "]");
   }
   {
     bool any = false;
     for (int i = 0; i < MAX_DEAUTH; i++)
       if (g_cap.deauths_attr[i].used)
         any = true;
-    if (any) {
-      n += snprintf(j + n, cap - n, ",\"dea\":[");
+    if (any && n < cap - 256) {
+      n = jcat(j, cap, n, ",\"dea\":[");
       bool first = true;
-      for (int i = 0; i < MAX_DEAUTH; i++) {
+      for (int i = 0; i < MAX_DEAUTH && n < cap - 160; i++) {
         deauth_entry_t *t = &g_cap.deauths_attr[i];
         if (!t->used)
           continue;
-        n += snprintf(j + n, cap - n, "%s{\"t\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"s\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"n\":%lu",
-                      first ? "" : ",",
-                      t->target[0], t->target[1], t->target[2], t->target[3], t->target[4], t->target[5],
-                      t->source[0], t->source[1], t->source[2], t->source[3], t->source[4], t->source[5],
-                      (unsigned long) t->count);
+        n = jcat(j, cap, n, "%s{\"t\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"s\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"n\":%lu",
+                 first ? "" : ",",
+                 t->target[0], t->target[1], t->target[2], t->target[3], t->target[4], t->target[5],
+                 t->source[0], t->source[1], t->source[2], t->source[3], t->source[4], t->source[5],
+                 (unsigned long) t->count);
         if (t->n_deauth || t->n_disassoc)
-          n += snprintf(j + n, cap - n, ",\"nd\":%lu,\"ns\":%lu", (unsigned long) t->n_deauth, (unsigned long) t->n_disassoc);
-        // sparse reason-code histogram - only buckets that fired. mechanism
-        // evidence: r4 = inactivity eviction, r7 = class-3 state-mismatch loop.
+          n = jcat(j, cap, n, ",\"nd\":%lu,\"ns\":%lu", (unsigned long) t->n_deauth, (unsigned long) t->n_disassoc);
         bool anyrc = false;
         for (int r = 0; r < 24; r++)
           if (t->rc[r])
             anyrc = true;
         if (anyrc) {
-          n += snprintf(j + n, cap - n, ",\"rc\":{");
+          n = jcat(j, cap, n, ",\"rc\":{");
           bool firstrc = true;
-          for (int r = 0; r < 24; r++) {
+          for (int r = 0; r < 24 && n < cap - 32; r++) {
             if (!t->rc[r])
               continue;
-            n += snprintf(j + n, cap - n, "%s\"%d\":%u", firstrc ? "" : ",", r, t->rc[r]);
+            n = jcat(j, cap, n, "%s\"%d\":%u", firstrc ? "" : ",", r, t->rc[r]);
             firstrc = false;
           }
-          n += snprintf(j + n, cap - n, "}");
+          n = jcat(j, cap, n, "}");
         }
-        n += snprintf(j + n, cap - n, "}");
+        n = jcat(j, cap, n, "}");
         first = false;
       }
-      n += snprintf(j + n, cap - n, "]");
+      n = jcat(j, cap, n, "]");
     }
   }
   {
@@ -421,23 +437,23 @@ int publish_stats(uint32_t uptime_s, int rr, uint32_t boots, uint32_t sniff_ms, 
     for (int i = 0; i < MAX_CSA; i++)
       if (g_cap.csas[i].used)
         any = true;
-    if (any) {
-      n += snprintf(j + n, cap - n, ",\"csa\":[");
+    if (any && n < cap - 128) {
+      n = jcat(j, cap, n, ",\"csa\":[");
       bool first = true;
-      for (int i = 0; i < MAX_CSA; i++) {
+      for (int i = 0; i < MAX_CSA && n < cap - 96; i++) {
         csa_entry_t *t = &g_cap.csas[i];
         if (!t->used)
           continue;
-        n += snprintf(j + n, cap - n, "%s{\"b\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"from\":%u,\"to\":%u,\"cnt\":%u,\"seen\":%lu}",
-                      first ? "" : ",",
-                      t->bssid[0], t->bssid[1], t->bssid[2], t->bssid[3], t->bssid[4], t->bssid[5],
-                      t->from_ch, t->to_ch, t->last_count, (unsigned long) t->seen);
+        n = jcat(j, cap, n, "%s{\"b\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"from\":%u,\"to\":%u,\"cnt\":%u,\"seen\":%lu}",
+                 first ? "" : ",",
+                 t->bssid[0], t->bssid[1], t->bssid[2], t->bssid[3], t->bssid[4], t->bssid[5],
+                 t->from_ch, t->to_ch, t->last_count, (unsigned long) t->seen);
         first = false;
       }
-      n += snprintf(j + n, cap - n, "]");
+      n = jcat(j, cap, n, "]");
     }
   }
-  n += snprintf(j + n, cap - n, "}");
+  n = jcat(j, cap, n, "}");
   int rc = pub("stats", j, n);
   free(j);
   return rc;

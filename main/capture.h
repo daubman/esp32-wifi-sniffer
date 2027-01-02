@@ -122,6 +122,16 @@ typedef struct {
   uint32_t rssi_n[MAX_CHANNEL + 2];
   int8_t rssi_max[MAX_CHANNEL + 2];
   uint32_t airtime_us[MAX_CHANNEL + 2];  // estimated airtime, all frame types
+  // exact own-network vs foreign-network per-channel split, classified in the
+  // rx callback against our own home bssids (learned from census scan + beacons
+  // matching detail ssids). solves the own-load confound where occupied channels
+  // looked toxic simply because our own clients dominated the channel counters.
+  uint32_t own_data[MAX_CHANNEL + 2];
+  uint32_t own_retries[MAX_CHANNEL + 2];
+  uint32_t own_airtime_us[MAX_CHANNEL + 2];
+  uint32_t for_data[MAX_CHANNEL + 2];
+  uint32_t for_retries[MAX_CHANNEL + 2];
+  uint32_t for_airtime_us[MAX_CHANNEL + 2];
   uint32_t dwell_ms[MAX_CHANNEL + 2];    // actual time tuned per channel - utilization denominator
   uint32_t ht_frames[MAX_CHANNEL + 2];   // ht/vht frames - phy modernization mix
   int32_t noise_sum[MAX_CHANNEL + 2];    // per-packet noise floor accumulation
@@ -149,7 +159,10 @@ typedef struct {
 extern capture_t g_cap;
 
 void capture_reset_epoch(void);
+void capture_reset_persistent(void);
 void capture_init(void);
+void capture_register_own_bssid(const uint8_t bssid[6], uint8_t ch);
+bool capture_is_own_bssid(const uint8_t bssid[6]);
 bool capture_strongest_ap(const char *ssid, uint8_t bssid_out[6], uint8_t *ch_out);
 // registered as the promiscuous rx callback
 void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type);

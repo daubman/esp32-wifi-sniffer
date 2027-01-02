@@ -1,9 +1,51 @@
 #include "capture.h"
+#include "esp_attr.h"
 #include "esp_wifi.h"
 #include <stdio.h>
 #include "secrets.h"
 
 capture_t g_cap;
+
+// own home-network bssids learned from census scan and beacons matching
+// capture_wants_detail() (our own ssids, excluding separate-site networks like
+// 7Larsen). kept in noinit so epoch-end esp_restart retains known own bssids
+// immediately at the start of the next capture window.
+#define MAX_OWN_BSSIDS 32
+typedef struct {
+  uint8_t bssid[6];
+  uint8_t ch;
+  bool used;
+} own_bssid_t;
+static __NOINIT_ATTR own_bssid_t g_own_bssids[MAX_OWN_BSSIDS];
+static __NOINIT_ATTR int g_own_bssids_n;
+
+void capture_register_own_bssid(const uint8_t bssid[6], uint8_t ch) {
+  if (!bssid)
+    return;
+  for (int i = 0; i < g_own_bssids_n && i < MAX_OWN_BSSIDS; i++) {
+    if (g_own_bssids[i].used && memcmp(g_own_bssids[i].bssid, bssid, 6) == 0) {
+      if (ch >= 1 && ch <= MAX_CHANNEL)
+        g_own_bssids[i].ch = ch;
+      return;
+    }
+  }
+  if (g_own_bssids_n >= MAX_OWN_BSSIDS)
+    return;
+  memcpy(g_own_bssids[g_own_bssids_n].bssid, bssid, 6);
+  g_own_bssids[g_own_bssids_n].ch = ch;
+  g_own_bssids[g_own_bssids_n].used = true;
+  g_own_bssids_n++;
+}
+
+bool capture_is_own_bssid(const uint8_t bssid[6]) {
+  if (!bssid)
+    return false;
+  for (int i = 0; i < g_own_bssids_n && i < MAX_OWN_BSSIDS; i++) {
+    if (g_own_bssids[i].used && memcmp(g_own_bssids[i].bssid, bssid, 6) == 0)
+      return true;
+  }
+  return false;
+}
 
 // full ie hex is captured for the uplink ssid plus anything in DETAIL_SSIDS
 // (optional comma-separated list in secrets.h, e.g. "MyNet,MyIoT,MyGuest")
@@ -34,14 +76,24 @@ bool capture_wants_detail(const char *ssid) {
   return false;
 }
 
-// tracked-mac config: lives outside g_cap so epoch resets do not clear it.
-// reset copies the macs back into the fresh per-epoch stat entries.
-static uint8_t g_tracked_cfg[MAX_TRACKED][6];
-static int g_tracked_n = 0;
+// tracked-mac config: lives in noinit so epoch-end esp_restart retains the
+// watchlist even if an uplink fails to re-fetch tracked.json. cold-boot
+// zeroed via capture_reset_persistent() under PERSIST_MAGIC.
+static __NOINIT_ATTR uint8_t g_tracked_cfg[MAX_TRACKED][6];
+static __NOINIT_ATTR int g_tracked_n;
+
+void capture_reset_persistent(void) {
+  memset(g_tracked_cfg, 0, sizeof(g_tracked_cfg));
+  g_tracked_n = 0;
+  memset(g_own_bssids, 0, sizeof(g_own_bssids));
+  g_own_bssids_n = 0;
+}
 
 void capture_set_tracked(const uint8_t macs[][6], int n) {
   if (n > MAX_TRACKED)
     n = MAX_TRACKED;
+  if (n < 0)
+    n = 0;
   memset(g_tracked_cfg, 0, sizeof(g_tracked_cfg));
   for (int i = 0; i < n; i++)
     memcpy(g_tracked_cfg[i], macs[i], 6);
@@ -49,12 +101,13 @@ void capture_set_tracked(const uint8_t macs[][6], int n) {
 }
 
 int capture_tracked_count(void) {
-  return g_tracked_n;
+  return (g_tracked_n >= 0 && g_tracked_n <= MAX_TRACKED) ? g_tracked_n : 0;
 }
 
 void capture_reset_epoch(void) {
   memset(&g_cap, 0, sizeof(g_cap));
-  for (int i = 0; i < g_tracked_n; i++) {
+  int tn = capture_tracked_count();
+  for (int i = 0; i < tn; i++) {
     memcpy(g_cap.tracked[i].mac, g_tracked_cfg[i], 6);
     g_cap.tracked[i].used = true;
     g_cap.tracked[i].rssi_max = -127;
@@ -252,6 +305,11 @@ static void handle_beacon(const wifi_promiscuous_pkt_t *pkt, uint8_t rxch, int8_
     p += 2 + l;
   }
 
+  // register own-network bssids dynamically as beacons arrive so data and mgmt
+  // frames in this same epoch classify accurately even after an AP channel move.
+  if (e->ssid[0] != 0 && capture_wants_detail(e->ssid))
+    capture_register_own_bssid(bssid, e->ap_channel ? e->ap_channel : rxch);
+
   // full tagged-params hex for detail ssids, captured once per epoch per bssid
   if (!e->has_hex && e->ssid[0] != 0 && capture_wants_detail(e->ssid)) {
     int cap = ies_len < IE_HEX_CAP ? ies_len : IE_HEX_CAP;
@@ -355,8 +413,10 @@ static uint32_t estimate_airtime_us(const wifi_pkt_rx_ctrl_t *rx) {
   if (len == 0)
     return 0;
   uint32_t bitrate_x10;  // 10x mbps to keep integer math
+  uint32_t preamble_us = 20;
   switch (phy_class(rx)) {
   case 0:  // 11b cck - rate field is the hw encoding, beacons/mgmt live here
+    preamble_us = 192;  // 802.11b long PLCP preamble+header (beacons/basic rates)
     switch (rx->rate) {
     case 0x0b: bitrate_x10 = 10; break;    // 1 mbit
     case 0x0f: bitrate_x10 = 20; break;    // 2 mbit
@@ -370,9 +430,8 @@ static uint32_t estimate_airtime_us(const wifi_pkt_rx_ctrl_t *rx) {
   case 3: bitrate_x10 = 400; break;   // vht
   default: bitrate_x10 = 500; break;  // he su/mu/ersu/tb + vht-mu: modern traffic
   }
-  // airtime = preamble (20us-ish, flattened) + payload time
   uint32_t payload_us = (uint32_t) ((len * 8ULL * 10ULL) / bitrate_x10);
-  return 20 + payload_us;
+  return preamble_us + payload_us;
 }
 
 static void track_talker(const uint8_t *mac, uint8_t rxch, int8_t rssi, uint32_t airtime, bool retry) {
@@ -446,12 +505,18 @@ static void track_deauth(const uint8_t *target, const uint8_t *source, uint16_t 
     e->n_disassoc++;
 }
 
-// advertised channel for a transmitting bssid, if the beacon survey knows it.
-// data frames heard on the wrong channel (bleed) get attributed to truth.
+// advertised channel for a bssid, checking beacon survey first then cached
+// own-bssid table (populated from phase-2 scan before beacons accumulate).
 static uint8_t ap_channel_of(const uint8_t *bssid) {
+  if (!bssid)
+    return 0;
   for (int i = 0; i < MAX_BEACONS; i++) {
     if (g_cap.beacons[i].used && memcmp(g_cap.beacons[i].bssid, bssid, 6) == 0)
       return g_cap.beacons[i].ap_channel;
+  }
+  for (int i = 0; i < g_own_bssids_n && i < MAX_OWN_BSSIDS; i++) {
+    if (g_own_bssids[i].used && memcmp(g_own_bssids[i].bssid, bssid, 6) == 0)
+      return g_own_bssids[i].ch;
   }
   return 0;
 }
@@ -561,26 +626,28 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
 
   if (type == WIFI_PKT_DATA) {
     bool retry = (pkt->payload[1] & 0x08) != 0;
+    uint8_t ds = pkt->payload[1] & 0x03;  // bit0=ToDS, bit1=FromDS
     // transmitter is always addr2 regardless of ds direction
-    const uint8_t *tx = pkt->rx_ctrl.sig_len >= 16 ? pkt->payload + 10 : NULL;
     const uint8_t *rx1 = pkt->rx_ctrl.sig_len >= 10 ? pkt->payload + 4 : NULL;
+    const uint8_t *tx = pkt->rx_ctrl.sig_len >= 16 ? pkt->payload + 10 : NULL;
+    const uint8_t *a3 = pkt->rx_ctrl.sig_len >= 22 ? pkt->payload + 16 : NULL;
+    // exact 802.11 BSSID extraction by ToDS/FromDS:
+    // ToDS=1,FromDS=0 (STA->AP uplink): addr1; ToDS=0,FromDS=1 (AP->STA): addr2;
+    // ToDS=0,FromDS=0 (IBSS): addr3; ToDS=1,FromDS=1 (WDS): addr2.
+    const uint8_t *bssid = (ds == 1) ? rx1 : (ds == 2 || ds == 3) ? tx : a3;
     if (g_tracked_n > 0 && (tx || rx1))
       track_frame(tx, rx1, rssi, airtime, retry);
     if (tx)
       track_talker(tx, rxch, rssi, airtime, retry);
-    // channel attribution refinement: when the transmitter is a surveyed ap
-    // whose advertised channel is known, the frame really occupies that
-    // channel even if bleed put it in this dwell. move retry+airtime accounting.
+    // channel attribution refinement: when the BSS's advertised channel is
+    // known, move bleed accounting for BOTH downlink (AP->STA) and uplink
+    // (STA->AP) frames onto the true operating channel.
     uint8_t effch = rxch;
-    if (tx) {
-      uint8_t apch = ap_channel_of(tx);
+    if (bssid) {
+      uint8_t apch = ap_channel_of(bssid);
       if (apch >= 1 && apch <= MAX_CHANNEL && apch != rxch) {
         g_cap.airtime_us[rxch] -= airtime < g_cap.airtime_us[rxch] ? airtime : g_cap.airtime_us[rxch];
         g_cap.airtime_us[apch] += airtime;
-        // the frame count must move with the airtime or the retry ratio
-        // denominator inflates on the real channel - retries were moved
-        // here while frames stayed on the bleed dwell, which is what made
-        // retry ratios exceed 1.0 on busy channels.
         if (g_cap.data[rxch] > 0)
           g_cap.data[rxch]--;
         g_cap.data[apch]++;
@@ -589,6 +656,17 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     }
     if (retry)
       g_cap.retries[effch]++;
+    if (bssid && capture_is_own_bssid(bssid)) {
+      g_cap.own_data[effch]++;
+      if (retry)
+        g_cap.own_retries[effch]++;
+      g_cap.own_airtime_us[effch] += airtime;
+    } else {
+      g_cap.for_data[effch]++;
+      if (retry)
+        g_cap.for_retries[effch]++;
+      g_cap.for_airtime_us[effch] += airtime;
+    }
     return;
   }
   if (type != WIFI_PKT_MGMT)
@@ -633,6 +711,12 @@ void capture_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
       reason = frame[24] | (frame[25] << 8);
     track_deauth(frame + 4, frame + 10, reason, subtype);
   }
+  // attribute management airtime (beacons, probe-resps, auth/assoc/deauth) to
+  // own vs foreign after handle_beacon has had a chance to register new bssids.
+  if (capture_is_own_bssid(frame + 16))
+    g_cap.own_airtime_us[rxch] += airtime;
+  else
+    g_cap.for_airtime_us[rxch] += airtime;
 }
 
 // strongest heard beacon for ssid - lets the uplink window skip scanning entirely
